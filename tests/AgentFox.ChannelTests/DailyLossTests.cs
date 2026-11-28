@@ -90,7 +90,9 @@ public sealed class DailyLossTests
         public readonly DailyLossGuard Guard;
         public readonly RecordingNotifier Notifier = new();
 
-        public Rig()
+        /// <param name="withSwitch">Build the guard with the protection-features switch, as the host does (off by
+        /// default). Without it the guard runs as it did before the switch existed.</param>
+        public Rig(bool withSwitch = false)
         {
             var options = Microsoft.Extensions.Options.Options.Create(new TradingAgentOptions());
             Configs = new PluginConfigManager(Root, NullLogger<PluginConfigManager>.Instance);
@@ -98,8 +100,12 @@ public sealed class DailyLossTests
             State.Update(new(true, true, "ok", DateTime.UtcNow) { Positions = [new("PPL", 100)], AvailableCashPkr = 0m });
             Guard = new DailyLossGuard(Calendar, State,
                 new CompositeLiveQuoteSource([Prices], NullLogger<CompositeLiveQuoteSource>.Instance),
-                Configs, Policy, options, NullLogger<DailyLossGuard>.Instance, Notifier);
+                Configs, Policy, options, NullLogger<DailyLossGuard>.Instance, Notifier,
+                withSwitch ? new ProtectionFeatures(options, Configs) : null);
         }
+
+        public Task SwitchAsync(bool on) =>
+            Configs.MergeConfigAsync("trading-agent", new() { [ProtectionFeatures.SettingKey] = on });
 
         public void Price(decimal last) => Prices.Quotes = Quotes(Q("PPL", last, 100m));
         public void Dispose() { try { Directory.Delete(Root, true); } catch (IOException) { } }
@@ -135,6 +141,49 @@ public sealed class DailyLossTests
         Assert.AreEqual("tripped", tripped.State);
         Assert.IsNotNull(tripped.TrippedOn, "the trip's date, while it is in force");
         Assert.AreSame(tripped, rig.Guard.Status);
+    }
+
+    [TestMethod]
+    public async Task WithTheProtectionFeaturesOff_TheGuardNeverTrips()
+    {
+        using var rig = new Rig(withSwitch: true);
+        rig.Price(90m);
+
+        Assert.AreEqual("feature-off", await rig.Guard.CheckAsync(), "a 10% loss, but the switch is off by default");
+        Assert.AreEqual(TradingStopMode.Off, rig.Policy.Current().TradingStop);
+        Assert.IsFalse(rig.Notifier.Sent.Any(), "and nobody is told anything");
+
+        await rig.SwitchAsync(true);
+        Assert.AreEqual("tripped", await rig.Guard.CheckAsync(), "on for this account: it trips as before");
+    }
+
+    [TestMethod]
+    public async Task ATripFromBeforeTheSwitchWentOffIsStillClearedAtTheNextSession()
+    {
+        using var rig = new Rig(withSwitch: true);
+        await rig.SwitchAsync(true);
+        rig.Price(90m);
+        await rig.Guard.CheckAsync();
+        await rig.SwitchAsync(false);
+
+        rig.Calendar.DayOffset++;
+        Assert.AreEqual("reset", await rig.Guard.CheckAsync(), "a stop this guard set is never left in force");
+        Assert.AreEqual(TradingStopMode.Off, rig.Policy.Current().TradingStop);
+    }
+
+    [TestMethod]
+    public void TheProtectionFeaturesAreOffByDefault_AndTheSettingWins()
+    {
+        var options = new TradingAgentOptions();
+        Assert.IsFalse(ProtectionFeatures.Read(null, options));
+        Assert.IsFalse(ProtectionFeatures.Read(new Dictionary<string, object?>(), options));
+        Assert.IsTrue(ProtectionFeatures.Read(new Dictionary<string, object?> { ["protectionFeatures"] = true }, options));
+        Assert.IsTrue(ProtectionFeatures.Read(new Dictionary<string, object?> { ["protectionFeatures"] = "True" }, options));
+        options.ProtectionFeaturesEnabled = true;
+        Assert.IsFalse(ProtectionFeatures.Read(new Dictionary<string, object?> { ["protectionFeatures"] = false }, options),
+            "the account's own setting outranks the configured default");
+        Assert.IsTrue(ProtectionFeatures.Read(new Dictionary<string, object?> { ["protectionFeatures"] = "garbage" }, options));
+        Assert.IsTrue(ProtectionFeatures.IsOn(null), "a worker built without the switch (a test host) runs");
     }
 
     [TestMethod]

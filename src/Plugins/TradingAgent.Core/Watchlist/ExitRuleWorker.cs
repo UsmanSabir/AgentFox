@@ -41,12 +41,15 @@ public sealed class ExitRuleWorker : BackgroundService
     private readonly IOptions<TradingAgentOptions> _options;
     private readonly ILogger<ExitRuleWorker> _logger;
     private readonly IUserNotifier? _notifier;
+    private readonly ProtectionFeatures? _features;
     private readonly HashSet<string> _done = [];
 
     public ExitRuleWorker(IServiceScopeFactory scopes, IMarketCalendar calendar, TradingReconciliationState reconciliation,
         PsxDataClient psx, CompositeLiveQuoteSource quotes, PluginConfigManager configs, TradingPolicyProvider policy,
-        IOptions<TradingAgentOptions> options, ILogger<ExitRuleWorker> logger, IUserNotifier? notifier = null)
+        IOptions<TradingAgentOptions> options, ILogger<ExitRuleWorker> logger, IUserNotifier? notifier = null,
+        ProtectionFeatures? features = null)
     {
+        _features = features;
         _scopes = scopes; _calendar = calendar; _reconciliation = reconciliation; _psx = psx; _quotes = quotes;
         _configs = configs; _policy = policy; _options = options; _logger = logger; _notifier = notifier;
     }
@@ -77,7 +80,7 @@ public sealed class ExitRuleWorker : BackgroundService
     internal async Task<IReadOnlyList<ExitCandidate>> RunOnceAsync(CancellationToken ct = default)
     {
         var action = Action();
-        if (action == ExitRuleAction.Off) return [];
+        if (action == ExitRuleAction.Off || !ProtectionFeatures.IsOn(_features)) return [];
 
         var snapshot = _reconciliation.Current;
         if (!snapshot.Supported || !snapshot.Healthy) return [];

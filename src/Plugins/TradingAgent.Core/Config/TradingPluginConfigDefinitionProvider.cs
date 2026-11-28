@@ -86,6 +86,17 @@ public sealed class TradingPluginConfigDefinitionProvider : IPluginConfigDefinit
                 },
                 new PluginConfigFieldDefinition
                 {
+                    Key = ProtectionFeatures.SettingKey,
+                    Label = "Protection features (preview)",
+                    Description = "Shows the protection panels, coverage badges and banner, and turns on their alerts and " +
+                                  "proposals: coverage, exit rules, stop advice, pre-event, corporate actions, portfolio " +
+                                  "review and the daily loss limit. Off by default while it is evaluated. The order " +
+                                  "safety fixes run either way.",
+                    Type = "boolean",
+                    DefaultValue = options.ProtectionFeaturesEnabled
+                },
+                new PluginConfigFieldDefinition
+                {
                     Key = "exitRulesAction",
                     Label = "Exit rules",
                     Description = "What a position plan's exit rules do when they fire. Propose: a trade proposal you " +
