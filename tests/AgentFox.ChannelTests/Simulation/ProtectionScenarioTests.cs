@@ -1,4 +1,5 @@
 using TradingAgent.Market;
+using TradingAgent.Tools;
 namespace AgentFox.ChannelTests.Simulation;
 
 /// <summary>
