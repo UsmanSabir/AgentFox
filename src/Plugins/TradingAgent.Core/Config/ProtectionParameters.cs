@@ -55,7 +55,7 @@ public static class ProtectionParameters
         new("Position modes", "TradeMode.BreakEvenAtR", "R", "TRADE: the stop is proposed at the entry once the highest close reaches this."),
         new("Position modes", "TradeMode.TrailAtrMultiple", "× ATR14 below the highest close", "TRADE: the trail, on settled closes, proposed up-only."),
         new("Position modes", "TradeMode.TimeStopWeeks", "weeks",
-            "TRADE: no close at +1R within this many weeks is flagged. Empty = waits for a value; a plan's own still applies."),
+            "TRADE: no close at +1R within this many weeks is flagged; a plan's own wins. Empty = off."),
         new("Position modes", "TradeMode.RelativeStrengthExit", "true / false", "TRADE: the relative-strength exit against the KSE-100."),
         new("Position modes", "TradeMode.VolumeClimax", "true / false", "TRADE: the volume-climax exit."),
         new("Position modes", "TradeMode.VolumeClimaxDropPct", "% from the previous close", "Volume climax: the fall that can fire it."),
@@ -69,7 +69,7 @@ public static class ProtectionParameters
         new("Pre-event", "PreEvent.TradingDaysBefore", "trading days", "How far ahead of an event to propose or alert. 0 = off."),
         new("Pre-event", "PreEvent.TradeTrimPct", "% of the position", "TRADE: the share proposed for sale ahead of the event."),
         new("Pre-event", "PreEvent.TradeTightenStopAtrMultiple", "× ATR14 below the last close",
-            "TRADE: the tightened stop proposed ahead of the event. Empty = the alert asks for it without a number."),
+            "TRADE: the tightened stop proposed ahead of the event, up-only. Empty = the alert asks for it without a number."),
         new("Pre-event", "PreEvent.MacroEventsPath", "path", "The macro calendar (SBP MPS, budget, IMF review), relative to the workspace."),
         new("Pre-event", "PreEvent.IncludeResults", "true / false", "Include held companies' results dates."),
 
