@@ -27,7 +27,6 @@ public sealed class BrokerReconciliationWorker : BackgroundService, IMarketSessi
     private readonly SemaphoreSlim _runGate = new(1, 1);
 
     private readonly AgentFox.Plugins.Interfaces.IUserNotifier? _notifier;
-    private readonly TradingPolicyProvider? _policy;
     private readonly DateTime _startedUtc = DateTime.UtcNow;
     private bool _notReadyAlerted;
 
@@ -41,11 +40,9 @@ public sealed class BrokerReconciliationWorker : BackgroundService, IMarketSessi
         IMarketCalendar calendar,
         IOptions<TradingAgentOptions> options,
         ILogger<BrokerReconciliationWorker> logger,
-        AgentFox.Plugins.Interfaces.IUserNotifier? notifier = null,
-        TradingPolicyProvider? policy = null)
+        AgentFox.Plugins.Interfaces.IUserNotifier? notifier = null)
     {
         _notifier = notifier;
-        _policy = policy;
         _reader = reader;
         _state = state;
         _repository = repository;
@@ -183,8 +180,6 @@ public sealed class BrokerReconciliationWorker : BackgroundService, IMarketSessi
     private async Task AlertIfNeverReadyAsync(BrokerReconciliationSnapshot latest)
     {
         if (_notReadyAlerted || _state.HasBeenHealthy || _notifier is null) return;
-        // Paper and Shadow are not held by the gate (TradingReconciliationState.ReadinessApplies), so nothing waits.
-        if (_policy is not null && !TradingReconciliationState.ReadinessApplies(_policy.Current().ExecutionMode)) return;
         var status = _calendar.GetStatus();
         if (!status.IsOpen || DateTime.UtcNow - _startedUtc < NotReadyAlertAfter) return;
         if (status.SessionOpenPkt is { } opened && status.PktNow - opened < NotReadyAlertAfter) return;
