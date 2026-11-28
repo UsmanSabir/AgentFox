@@ -115,8 +115,10 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         RecentPriceWindow? recentPrices = null,
         IArmedOrderConditionEvaluator? conditions = null,
         MonitorTechnicalReadings? technicals = null,
-        IArmedOrderFireCheck? fireCheck = null)
+        IArmedOrderFireCheck? fireCheck = null,
+        TradingAgent.Reconciliation.TradingReconciliationState? reconciliation = null)
     {
+        _reconciliation = reconciliation;
         _recentPrices = recentPrices ?? new RecentPriceWindow();
         _conditions = conditions;
         _fireCheck = fireCheck;
@@ -650,6 +652,20 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
                 continue;
             }
 
+            // Reconcile first, act second (plan step 6): nothing fires before this process has read the account once.
+            // A restart mid-session otherwise judged armed orders against a position nobody had looked at yet.
+            if (_reconciliation is { HasBeenHealthy: false })
+            {
+                if (!_notReadyReported)
+                {
+                    _notReadyReported = true;
+                    _logger.LogWarning(
+                        "[ArmedOrders] {ArmedId} ({Symbol}) met its trigger, but the broker account has not been read "
+                        + "successfully since start; nothing fires until it is.", order.ArmedId, order.Symbol);
+                }
+                continue;
+            }
+
             // A backstop is not an ordinary armed order: it exists to cover the window where the
             // native stop does not, and must stand down the moment that stop is resting. Skipping
             // this check is exactly how "native plus a local backstop" becomes two orders selling
@@ -928,7 +944,11 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
                     groups, source,
                     // An order the operator armed by hand still fires on a manual-only symbol; one a
                     // strategy armed does not. Everything else the gate weighs is unaffected.
-                    new ApprovalContext(severity, "armed-order", order.OperatorOriginated));
+                    // A local backstop IS a protective stop, expressed locally: it shares the protection path's
+                    // standing authorisation (ApprovalGate.ProtectionSource) rather than an armed order's.
+                    new ApprovalContext(severity,
+                        order.ProtectiveStopId is not null ? ApprovalGate.ProtectionSource : "armed-order",
+                        order.OperatorOriginated));
                 var approvalReason = decision.Reason;
 
                 if (!decision.MayProceed)
@@ -1438,6 +1458,9 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
 
         return release.Released ? release.Reason : null;
     }
+
+    private readonly TradingAgent.Reconciliation.TradingReconciliationState? _reconciliation;
+    private bool _notReadyReported;
 
     /// <summary>
     /// Whether a protective stop's local backstop must hold fire, and why. Null means it may proceed.
