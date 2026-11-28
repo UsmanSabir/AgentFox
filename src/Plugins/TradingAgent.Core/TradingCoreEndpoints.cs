@@ -79,6 +79,9 @@ public sealed partial class TradingCoreEndpoints
 /// <paramref name="Active"/> when given; an unrecognised value is refused rather than guessed.</param>
 public sealed record KillSwitchRequest(bool Active, string? Reason = null, string? Mode = null);
 
+/// <summary>The daily loss limit (plan step 8): a percent of the start-of-day value and/or an amount; 0 = off.</summary>
+public sealed record DailyLossLimitRequest(decimal? LimitPct, decimal? LimitPkr);
+
 /// <summary>Protect a held stock from the dashboard (P0). Quantity defaults to every share no active stop covers.</summary>
 public sealed record ProtectHoldingRequest(string? Symbol, decimal? Trigger, decimal? Limit = null, int? Quantity = null, string? Reason = null);
 

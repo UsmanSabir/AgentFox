@@ -275,7 +275,8 @@ public sealed class TradingAgentRuntime
         services.AddSingleton<TradingAgent.Observability.TradingHealthReporter>();
         services.AddHostedService<TradingAgent.Observability.TradingHeartbeatSender>();
         // Daily loss limit (plan step 8): switches entries off past the limit, back on at the next session.
-        services.AddHostedService<TradingAgent.Risk.DailyLossGuard>();
+        services.AddSingleton<TradingAgent.Risk.DailyLossGuard>();
+        services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Risk.DailyLossGuard>());
         // Position-plan exit rules (plan step 10): proposal-only unless the user opts in to Act.
         services.AddSingleton<TradingAgent.Watchlist.ExitRuleWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.ExitRuleWorker>());

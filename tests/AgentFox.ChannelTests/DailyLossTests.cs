@@ -120,6 +120,24 @@ public sealed class DailyLossTests
     }
 
     [TestMethod]
+    public async Task TheDashboardStatusCarriesTheDaysResultAndTheTrip()
+    {
+        using var rig = new Rig();
+        Assert.AreEqual("not-checked", rig.Guard.Status.State);
+
+        rig.Price(98m);
+        var within = await rig.Guard.CheckAndRecordAsync();
+        Assert.AreEqual(("within", -200m, 10_000m, 2m, 3m), (within.State, within.PnlPkr!.Value, within.BasePkr!.Value, within.LossPct!.Value, within.LimitPct));
+        Assert.IsNull(within.TrippedOn);
+
+        rig.Price(96.5m);
+        var tripped = await rig.Guard.CheckAndRecordAsync();
+        Assert.AreEqual("tripped", tripped.State);
+        Assert.IsNotNull(tripped.TrippedOn, "the trip's date, while it is in force");
+        Assert.AreSame(tripped, rig.Guard.Status);
+    }
+
+    [TestMethod]
     public async Task TheNextSessionSwitchesBuyingBackOn()
     {
         using var rig = new Rig();
