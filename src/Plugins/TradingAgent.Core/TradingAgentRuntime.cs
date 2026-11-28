@@ -279,6 +279,8 @@ public sealed class TradingAgentRuntime
         // Position-plan exit rules (plan step 10): proposal-only unless the user opts in to Act.
         services.AddSingleton<TradingAgent.Watchlist.ExitRuleWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.ExitRuleWorker>());
+        services.AddSingleton<TradingAgent.Watchlist.ProtectionCoverageWatch>();
+        services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.ProtectionCoverageWatch>());
         services.AddSingleton<TradingAgent.Watchlist.PositionModeWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.PositionModeWorker>());
 
