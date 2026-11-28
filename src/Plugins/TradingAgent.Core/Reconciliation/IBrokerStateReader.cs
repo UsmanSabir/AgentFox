@@ -186,4 +186,13 @@ public sealed class TradingReconciliationState
     {
         get { lock (_gate) return _hasBeenHealthy; }
     }
+
+    /// <summary>
+    /// Whether the readiness gate applies to an account trading in <paramref name="executionMode"/>: only the modes
+    /// that send orders to the broker (ApprovalRequired, BoundedAuto). Paper and Shadow orders never reach the broker,
+    /// so there is no position to reconcile before acting; gating them made every armed order of a Paper account with
+    /// no broker session (or a lapsed one) wait for a read that never comes (review, 2026-11-29).
+    /// </summary>
+    public static bool ReadinessApplies(string? executionMode) =>
+        executionMode?.Trim().ToUpperInvariant() is "APPROVALREQUIRED" or "BOUNDEDAUTO";
 }
