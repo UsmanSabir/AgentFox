@@ -91,6 +91,7 @@ public sealed class ProtectiveStopWorker
     private readonly IRuntimePluginOptions<AhkConfig>? _brokerConfig;
     private readonly IMarketPhase? _marketPhase;
     private readonly CompositeLiveQuoteSource? _quotes;
+    private readonly TradingAgent.AhlAnalytics.AhlAnalyticsClient? _analytics;
 
     /// <summary>The halt a "skipped while halted" line was last written for, so a long halt logs it once.</summary>
     private DateTime? _haltSkipLoggedFor;
@@ -251,8 +252,10 @@ public sealed class ProtectiveStopWorker
         IEnumerable<IStopReplacementObserver>? replacementObservers = null,
         IRuntimePluginOptions<AhkConfig>? brokerConfig = null,
         IMarketPhase? marketPhase = null,
-        CompositeLiveQuoteSource? quotes = null)
+        CompositeLiveQuoteSource? quotes = null,
+        TradingAgent.AhlAnalytics.AhlAnalyticsClient? analytics = null)
     {
+        _analytics = analytics;
         _marketPhase = marketPhase;
         _quotes = quotes;
         if (marketPhase is not null) marketPhase.Changed += OnMarketPhaseChanged;
@@ -1250,6 +1253,72 @@ public sealed class ProtectiveStopWorker
         }
 
         if (firstForThisReopen) _logger.LogWarning("[ProtectiveStops] {StopId}: {Why}", stop.StopId, why);
+        return true;
+    }
+
+    /// <summary>
+    /// The lower-lock queue (plan step 10): a stranded stop on a stock locked at its lower circuit is re-queued AT the
+    /// lock, for time priority. Only for a position whose plan opts in; behind <c>LowerLockQueueEnabled</c>, which stays
+    /// off until the broker confirms such a sell is accepted during a lock — while off, it writes what it would have done
+    /// to the decision log (once per stop per day) and returns false. True when it acted (or is mid-way through acting).
+    /// </summary>
+    private async Task<bool> QueueAtLowerLockAsync(ITradingRepository repository, ProtectiveStop stop, string orderNo,
+        decimal limit, int? remaining, decimal? held, DateOnly today, CancellationToken ct)
+    {
+        if (repository is not IPositionPlanStore plans || _analytics is null) return false;
+        PositionPlan? plan;
+        try { plan = await plans.GetPositionPlanAsync(stop.Symbol, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "[ProtectiveStops] No plan read."); return false; }
+        if (plan is not { LowerLockQueue: true }) return false;
+
+        decimal? lowerLock = null, last = null;
+        try
+        {
+            var snapshot = await _analytics.GetMarketSnapshotAsync(forceRefresh: false, allowHandshake: false, ct: ct);
+            if (snapshot?.Equities is { } equities && equities.TryGetValue(stop.Symbol.ToUpperInvariant(), out var equity))
+                lowerLock = equity.LowerLock;
+            if (_quotes is not null && (await _quotes.GetQuotesAsync(ct)).Quotes.TryGetValue(stop.Symbol, out var q)) last = q.Current;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "[ProtectiveStops] The lower lock for {Symbol} could not be read.", stop.Symbol);
+            return false;
+        }
+
+        if (LowerLockQueue.RequeueAt(limit, last, lowerLock) is not { } lockPrice) return false;
+        var why = $"{stop.Symbol} is locked at its lower circuit {lockPrice:0.##}; the stop's limit {limit:0.##} rests above it "
+                  + "where nobody is buying. Re-queueing the sell at the lock joins the only queue that can trade today.";
+
+        if (!_options.Value.LowerLockQueueEnabled)
+        {
+            if (MarkAlerted(stop, "lower-lock-shadow", today))
+                await RecordShadowAsync(repository, "lower-lock-queue", stop.Symbol, stop.StopId,
+                    $"Leave the limit at {limit:0.##}", $"Re-queue at {lockPrice:0.##}", why, ct);
+            return false;
+        }
+
+        if (held is not { } holding || holding <= 0m) return true;
+        var cancelled = await _canceller.CancelOrderAsync(orderNo, ct);
+        if (!cancelled.Gone || cancelled.GoneUncancelled) return true;   // unconfirmed, or it traded: the next pass reads it
+        await MarkOwnCancelAsync(repository, stop.StopId, orderNo, "stranded", ct);
+
+        var quantity = (int)Math.Min(holding, remaining is > 0 ? remaining.Value : holding);
+        var signal = new TradingSignal
+        {
+            IsSignal = true, Action = "SELL", Symbol = stop.Symbol, Quantity = quantity, OrderType = "LIMIT",
+            EntryPrice = lockPrice, Confidence = "HIGH", RawMessage = $"protective-stop-lower-lock:{stop.StopId}"
+        };
+        var groups = new[] { (IReadOnlyList<TradingSignal>)[signal] };
+        var key = $"protective-stop-lower-lock:{stop.StopId}:{today:yyyyMMdd}:{orderNo}";
+        var approval = _approvals.Decide(groups, key, new ApprovalContext(null, ApprovalGate.ProtectionSource, stop.OperatorOriginated));
+        var result = approval.MayProceed ? await _manager.ExecuteGroupsAsync(groups, key, approval.Authorization, ct) : null;
+        var placed = result is { Executed: true } && result.Groups.FirstOrDefault()?.FirstOrDefault() is { Success: true };
+
+        _logger.LogWarning("[ProtectiveStops] {StopId} ({Symbol}): lower-lock re-queue at {Price} {Outcome}.",
+            stop.StopId, stop.Symbol, lockPrice, placed ? "placed" : "FAILED: " + (result?.Reason ?? approval.Reason));
+        await AlertOnceAsync(stop, placed ? "lower-lock-queued" : "lower-lock-failed", today, placed
+            ? $"🔒 **Locked at the lower circuit — {stop.Symbol}**\n• {why}\n• SELL {quantity:N0} queued at {lockPrice:0.##}"
+            : $"⚠️ **Lower-lock re-queue failed — {stop.Symbol} is not protected**\n• {result?.Reason ?? approval.Reason}\n_Sell by hand._");
         return true;
     }
 
@@ -2377,6 +2446,8 @@ public sealed class ProtectiveStopWorker
 
         var limit = stranded.Price ?? stop.StopLimit;
         var remaining = stranded.Quantity;
+
+        if (await QueueAtLowerLockAsync(repository, stop, orderNo, limit, remaining, held, today, ct)) return true;
 
         if (!stop.SellAtMarketIfMissed)
         {

@@ -31,6 +31,8 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 | Parameter | Default | Unit | Settings key | Meaning |
 |---|---|---|---|---|
 | `ExitRulesAction` | `Propose` | Off / Propose / Act | `exitRulesAction` | What a position plan's exit rules do when they fire: propose a sale you approve, or arm it. |
+| `CorporateActionStops` | `Propose` | Off / Propose / Act | — | On an ex-date, propose (or make) the stop adjustment for a dividend or bonus; rights are only flagged. |
+| `LowerLockQueueEnabled` | `false` | true / false | — | Re-queue a stranded stop at the lower circuit when the stock locks there. Off until the broker confirms. |
 
 ## Halts
 

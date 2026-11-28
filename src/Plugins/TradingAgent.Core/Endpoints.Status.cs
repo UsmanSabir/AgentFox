@@ -111,6 +111,49 @@ public sealed partial class TradingCoreEndpoints
             return Results.Ok(new { sessionEstablished, reconciliation = snapshot });
         }).RequireAuthorization("TradingTrader");
 
+        // Move a protective stop (plan step 10; owner Q7): a raise needs nothing more; a LOWER needs `confirmLower` and is
+        // recorded with who confirmed it — the only way a stop moves down besides an automated corporate action.
+        // The repository's guard enforces both; this endpoint only supplies the authority a person gave.
+        trading.MapPost("/protective-stops/{stopId}/move", async (
+            string stopId, MoveStopRequest body, ITradingRepository repository, HttpContext http, CancellationToken ct) =>
+        {
+            var current = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+                .FirstOrDefault(s => s.StopId == stopId && s.State == "active");
+            if (current is null)
+                return Results.NotFound(new { error = "not_found", message = "No active protective stop has that id." });
+            if (body.Trigger is not > 0 || body.Limit is not > 0 || body.Limit > body.Trigger)
+                return Results.BadRequest(new { error = "invalid_levels", message = "The limit must be positive and at or below the trigger." });
+
+            var lowering = body.Trigger < current.StopTrigger;
+            if (lowering && body.ConfirmLower != true)
+                return Results.BadRequest(new
+                {
+                    error = "confirm_lower",
+                    message = $"{body.Trigger} is below the current {current.StopTrigger} stop. Lowering a stop needs an explicit confirmation."
+                });
+
+            var who = http.User.Identity?.Name ?? "owner";
+            var successor = current with
+            {
+                StopId = Guid.NewGuid().ToString("N"),
+                StopTrigger = body.Trigger.Value,
+                StopLimit = body.Limit.Value,
+                DesiredQuantity = body.DesiredQuantity is > 0 ? body.DesiredQuantity.Value : current.DesiredQuantity,
+                SupersedesStopId = current.StopId,
+                PlacedQuantity = 0, LastPlacedSessionDate = null, LastOrderNo = null, LocalBackstopArmedId = null,
+                CreatedUtc = DateTime.UtcNow,
+                Note = body.Reason ?? current.Note,
+                LoweringAuthorizedBy = lowering ? $"{who}, confirmed{(body.Reason is { Length: > 0 } r ? $": {r}" : "")}" : null
+            };
+            try { await repository.SaveProtectiveStopAsync(successor, ct); }
+            catch (Exception ex) when (ex is ProtectiveStopLoweringRefusedException or ProtectiveStopSupersedeConflictException)
+            {
+                return Results.Conflict(new { error = "refused", message = ex.Message });
+            }
+            http.RequestServices.GetService<ProtectiveStopWorker>()?.TriggerSoon();
+            return Results.Ok(new { stopId = successor.StopId, replaces = current.StopId, lowered = lowering });
+        }).RequireAuthorization("TradingRiskManager");
+
         // Position plans (plan step 9): the owner's protection plan per held position. Writes name the version they read.
         trading.MapGet("/position-plans", async (ITradingRepository repository, CancellationToken ct) =>
             repository is IPositionPlanStore store
