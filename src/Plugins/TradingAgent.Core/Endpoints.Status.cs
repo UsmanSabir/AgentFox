@@ -243,6 +243,28 @@ public sealed partial class TradingCoreEndpoints
         // heartbeat pushes to the fleet watchdog.
         trading.MapGet("/health", (TradingHealthReporter reporter) => Results.Ok(reporter.Report()));
 
+        // Daily loss (plan step 8): the guard's last check, and the limit, which the owner may change (Settings overlay).
+        trading.MapGet("/daily-loss", (HttpContext http) =>
+            http.RequestServices.GetService<TradingAgent.Risk.DailyLossGuard>() is { } guard
+                ? Results.Ok(guard.Status)
+                : Results.Ok(new { state = "unsupported" }));
+
+        trading.MapPut("/daily-loss", async (DailyLossLimitRequest body, PluginConfigManager configs, HttpContext http,
+            ILogger<TradingCoreEndpoints> logger) =>
+        {
+            if (body.LimitPct is < 0 or > 50 || body.LimitPkr is < 0)
+                return Results.BadRequest(new { error = "invalid_limit", message = "The percent must be between 0 and 50 (0 = off), the amount 0 or more." });
+            var changes = new Dictionary<string, object?>();
+            if (body.LimitPct is { } pct) changes["dailyLossLimitPct"] = pct;
+            if (body.LimitPkr is { } pkr) changes["dailyLossLimitPkr"] = pkr;
+            if (changes.Count == 0) return Results.BadRequest(new { error = "nothing", message = "Give a percent, an amount, or both." });
+            await configs.MergeConfigAsync("trading-agent", changes);
+            logger.LogWarning("[DailyLoss] Limit changed by {Who}: {Changes}.", http.User.Identity?.Name ?? "owner",
+                string.Join(", ", changes.Select(c => $"{c.Key}={c.Value}")));
+            var guard = http.RequestServices.GetService<TradingAgent.Risk.DailyLossGuard>();
+            return Results.Ok(guard is null ? new { saved = true } : (object)await guard.CheckAndRecordAsync(http.RequestAborted));
+        }).RequireAuthorization("TradingRiskManager");
+
         // How this account trades, and whether its owner has confirmed it (plan step 6, owner 2026-11-28). New hosted
         // tenants are provisioned in ApprovalRequired; nobody is switched silently — every account shows a notice until
         // its owner confirms a mode here, and keeping the current one is a valid confirmation.

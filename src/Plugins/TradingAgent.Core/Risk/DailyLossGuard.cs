@@ -112,6 +112,10 @@ public sealed class DailyLossGuard : BackgroundService
     private readonly ILogger<DailyLossGuard> _logger;
     private readonly IUserNotifier? _notifier;
     private string? _unknownLoggedFor;
+    private DailyResult? _lastResult;
+
+    /// <summary>The last check, for the dashboard: what it decided, the day's result when it was measured, and the limits.</summary>
+    public DailyLossStatus Status { get; private set; } = new(DateTime.MinValue, "not-checked", null, null, null, 0m, 0m, null, null);
 
     public DailyLossGuard(IMarketCalendar calendar, TradingReconciliationState reconciliation,
         CompositeLiveQuoteSource quotes, PluginConfigManager configs, TradingPolicyProvider policy,
@@ -125,12 +129,26 @@ public sealed class DailyLossGuard : BackgroundService
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            try { await CheckAsync(stoppingToken); }
+            try { await CheckAndRecordAsync(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex) { _logger.LogWarning(ex, "[DailyLoss] Check failed; trying again next minute."); }
             try { await Task.Delay(TimeSpan.FromSeconds(60), stoppingToken); }
             catch (OperationCanceledException) { break; }
         }
+    }
+
+    /// <summary>One check, its outcome kept in <see cref="Status"/>.</summary>
+    public async Task<DailyLossStatus> CheckAndRecordAsync(CancellationToken ct = default)
+    {
+        _lastResult = null;
+        var state = await CheckAsync(ct);
+        var runtime = _configs.GetConfig("trading-agent");
+        var (pct, pkr) = Limits(runtime);
+        var setBy = runtime.TryGetValue(SetByKey, out var raw) ? raw?.ToString() : null;
+        var r = _lastResult;
+        decimal? lossPct = r is { PnlPkr: { } p, BasePkr: { } b } && b > 0 ? Math.Round(-p / b * 100m, 2) : null;
+        return Status = new DailyLossStatus(DateTime.UtcNow, state, r?.PnlPkr, r?.BasePkr, lossPct, pct, pkr, r?.Reason,
+            setBy is { } by && by.StartsWith(SetByPrefix, StringComparison.Ordinal) ? by[SetByPrefix.Length..] : null);
     }
 
     /// <summary>One check: reset a previous session's trip, then measure today. Internal for tests.</summary>
@@ -168,6 +186,7 @@ public sealed class DailyLossGuard : BackgroundService
         var quotes = (await _quotes.GetQuotesAsync(ct)).Quotes;
         var fills = snapshot.Fills.Where(f => DateOnly.FromDateTime(f.FilledUtc.AddHours(5)).ToString("yyyy-MM-dd") == today).ToList();
         var result = DailyLoss.Compute(snapshot.Positions, fills, quotes, snapshot.AvailableCashPkr);
+        _lastResult = result;
         if (result.PnlPkr is null) return Unknown(today, result.Reason);
 
         if (DailyLoss.Breach(result, limitPct, limitPkr) is not { } why) return "within";
@@ -215,3 +234,11 @@ public sealed class DailyLossGuard : BackgroundService
         catch (Exception ex) { _logger.LogWarning(ex, "[DailyLoss] Could not deliver the alert."); }
     }
 }
+
+/// <summary>The daily-loss guard's last check, for the dashboard (plan step 8).</summary>
+/// <param name="State"><c>within</c>, <c>tripped</c>, <c>tripped-today</c>, <c>reset</c>, <c>unknown</c>, <c>closed</c>,
+/// <c>off</c>, <c>already-stopped</c> or <c>not-checked</c>.</param>
+/// <param name="LossPct">The day's LOSS as a percent of the start-of-day value (negative when the day is up).</param>
+/// <param name="TrippedOn">The PKT date the limit last switched entries off, while that trip is in force.</param>
+public sealed record DailyLossStatus(DateTime CheckedUtc, string State, decimal? PnlPkr, decimal? BasePkr, decimal? LossPct,
+    decimal LimitPct, decimal LimitPkr, string? Reason, string? TrippedOn);
