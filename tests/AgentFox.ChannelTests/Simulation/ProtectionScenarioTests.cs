@@ -375,6 +375,21 @@ public sealed class ProtectionScenarioTests
         Assert.IsTrue(state.HasBeenHealthy, "reconciled once since start; later health is the gate's own business");
     }
 
+    /// <summary>
+    /// The readiness gate holds only modes whose orders reach the broker. A Paper account with no broker session never
+    /// gets a healthy read, and gating it meant none of its armed orders ever fired (review, 2026-11-29).
+    /// </summary>
+    [TestMethod]
+    [DataRow("ApprovalRequired", true)]
+    [DataRow("BoundedAuto", true)]
+    [DataRow(" boundedauto ", true)]
+    [DataRow("Paper", false)]
+    [DataRow("Shadow", false)]
+    [DataRow("Disabled", false)]
+    [DataRow(null, false)]
+    public void ReadinessHoldsOnlyModesThatReachTheBroker(string? mode, bool applies) =>
+        Assert.AreEqual(applies, TradingAgent.Reconciliation.TradingReconciliationState.ReadinessApplies(mode));
+
     [TestMethod]
     public void TheApprovalRequiredChoiceSaysProtectiveStopsAreTheException()
     {
