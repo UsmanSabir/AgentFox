@@ -79,6 +79,10 @@ public sealed partial class TradingCoreEndpoints
 /// <paramref name="Active"/> when given; an unrecognised value is refused rather than guessed.</param>
 public sealed record KillSwitchRequest(bool Active, string? Reason = null, string? Mode = null);
 
+/// <summary>New levels for a protective stop; <paramref name="ConfirmLower"/> must be true to move it down.</summary>
+public sealed record MoveStopRequest(decimal? Trigger, decimal? Limit, bool? ConfirmLower = null, string? Reason = null,
+    int? DesiredQuantity = null);
+
 /// <summary>A position plan to save, and the version it was read at (0 for a new plan).</summary>
 public sealed record PositionPlanRequest(TradingAgent.Watchlist.PositionPlan Plan, int ExpectedVersion);
 

@@ -150,6 +150,20 @@ public class TradingAgentOptions
     /// </summary>
     public TradingAgent.Watchlist.ExitRuleAction ExitRulesAction { get; set; } = TradingAgent.Watchlist.ExitRuleAction.Propose;
 
+    /// <summary>
+    /// What happens to a protective stop on its stock's ex-date (dividend, bonus): Off, Propose (an alert with the
+    /// adjusted levels, applied when the owner confirms) or Act (the stop is moved, recorded as authorised by the
+    /// corporate action). Propose by default for every account (owner, 2026-11-28). Rights issues are only flagged.
+    /// </summary>
+    public TradingAgent.Watchlist.ExitRuleAction CorporateActionStops { get; set; } = TradingAgent.Watchlist.ExitRuleAction.Propose;
+
+    /// <summary>
+    /// Re-queue a stranded stop as a sell AT the lower circuit when its stock locks there (position plans opt in per
+    /// stock). OFF until the broker confirms such a sell is accepted and queued during a lock (owner, 2026-11-28); while
+    /// off, an opted-in plan only writes what it would have done to the decision log.
+    /// </summary>
+    public bool LowerLockQueueEnabled { get; set; }
+
     /// <summary>Seconds between market-state evaluations inside a session. Default 15.</summary>
     public int MarketStatePollSeconds { get; set; } = 15;
 

@@ -44,6 +44,12 @@ public static class ProtectionParameters
         new("Exit rules", "ExitRulesAction", "Off / Propose / Act",
             "What a position plan's exit rules do when they fire: propose a sale you approve, or arm it.", "exitRulesAction"),
 
+        new("Exit rules", "CorporateActionStops", "Off / Propose / Act",
+            "On an ex-date, propose (or make) the stop adjustment for a dividend or bonus; rights are only flagged."),
+
+        new("Exit rules", "LowerLockQueueEnabled", "true / false",
+            "Re-queue a stranded stop at the lower circuit when the stock locks there. Off until the broker confirms."),
+
         new("Halts", "MarketHaltHandling", "Off / Shadow / On", "Gate the workers on a detected market halt and its reopen."),
         new("Halts", "HaltIndexSymbol", "index symbol", "The index whose move starts a halt."),
         new("Halts", "HaltIndexMovePercent", "% from previous close", "The index move, either way, that starts a halt."),
