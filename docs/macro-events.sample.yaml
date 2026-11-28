@@ -11,6 +11,18 @@
 # An item without a valid date is skipped and logged, never guessed.
 #
 # This template carries NO real dates: fill them in from the SBP, Finance Division and IMF announcements.
+#
+# Where each kind of date comes from:
+#   SBP-MPS     SBP's advance MPC calendar, published each June for the coming fiscal year (July–June):
+#               https://www.sbp.org.pk/m_policy/mp-calendar.asp (the press release links it). The decision is announced on
+#               the meeting date. Dates are fixed a year ahead; SBP has occasionally moved or added a meeting, so re-check
+#               when a press release says so.
+#   BUDGET      Finance Division / National Assembly announcement, usually only a few weeks before (early to mid June).
+#               No calendar is published a year ahead: add it once the date is announced.
+#   IMF-REVIEW  IMF Pakistan country page and press releases (https://www.imf.org/en/Countries/PAK): mission dates,
+#               staff-level agreement, Executive Board meeting. Mission dates are often only reported a few weeks ahead
+#               (Finance Division, Dawn, Business Recorder); use the board date once it is on the IMF calendar.
+#   Results     not listed here: each held company's board meeting comes from the analytics feed (PreEvent.IncludeResults).
 
 events:
   # - date: 2027-01-26
