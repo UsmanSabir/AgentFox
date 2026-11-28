@@ -4,6 +4,12 @@ Generated from `TradingAgent.Config.ProtectionParameters` — edit the catalog, 
 Each is set under `Plugins:TradingAgent` (appsettings or environment, e.g. `Plugins__TradingAgent__DailyLossLimitPct`).
 Where a Settings key is listed, the value saved in Settings overrides the startup value without a restart.
 
+## Rollout
+
+| Parameter | Default | Unit | Settings key | Meaning |
+|---|---|---|---|---|
+| `ProtectionFeaturesEnabled` | `false` | true / false | `protectionFeatures` | The protection UI, alerts and proposals (coverage, exit rules, stop advice, pre-event, corporate actions, portfolio review, daily loss). Off by default, per account; the order safety fixes run either way. |
+
 ## Trading stop
 
 | Parameter | Default | Unit | Settings key | Meaning |

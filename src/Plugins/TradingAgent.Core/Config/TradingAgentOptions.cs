@@ -152,6 +152,13 @@ public class TradingAgentOptions
     public TradingAgent.Watchlist.ExitRuleAction ExitRulesAction { get; set; } = TradingAgent.Watchlist.ExitRuleAction.Propose;
 
     /// <summary>
+    /// The protection work users see — its UI, alerts and proposals (<see cref="ProtectionFeatures"/>). Off by default
+    /// (owner, 2026-11-29): switched on per account (Settings <c>protectionFeatures</c>) to evaluate on one hosted
+    /// account before anyone else gets it. The order-pipeline safety fixes are not behind it.
+    /// </summary>
+    public bool ProtectionFeaturesEnabled { get; set; }
+
+    /// <summary>
     /// What happens to a protective stop on its stock's ex-date (dividend, bonus): Off, Propose (an alert with the
     /// adjusted levels, applied when the owner confirms) or Act (the stop is moved, recorded as authorised by the
     /// corporate action). Propose by default for every account (owner, 2026-11-28). Rights issues are only flagged.

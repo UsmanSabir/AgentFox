@@ -111,6 +111,7 @@ public sealed class DailyLossGuard : BackgroundService
     private readonly IOptions<TradingAgentOptions> _options;
     private readonly ILogger<DailyLossGuard> _logger;
     private readonly IUserNotifier? _notifier;
+    private readonly ProtectionFeatures? _features;
     private string? _unknownLoggedFor;
     private DailyResult? _lastResult;
 
@@ -119,8 +120,10 @@ public sealed class DailyLossGuard : BackgroundService
 
     public DailyLossGuard(IMarketCalendar calendar, TradingReconciliationState reconciliation,
         CompositeLiveQuoteSource quotes, PluginConfigManager configs, TradingPolicyProvider policy,
-        IOptions<TradingAgentOptions> options, ILogger<DailyLossGuard> logger, IUserNotifier? notifier = null)
+        IOptions<TradingAgentOptions> options, ILogger<DailyLossGuard> logger, IUserNotifier? notifier = null,
+        ProtectionFeatures? features = null)
     {
+        _features = features;
         _calendar = calendar; _reconciliation = reconciliation; _quotes = quotes; _configs = configs;
         _policy = policy; _options = options; _logger = logger; _notifier = notifier;
     }
@@ -172,6 +175,9 @@ public sealed class DailyLossGuard : BackgroundService
             return "reset";
         }
 
+        // Behind the protection features (off by default). The reset above still runs, so a trip this guard set
+        // before the switch went off is cleared at the next session rather than left in force.
+        if (!ProtectionFeatures.IsOn(_features)) return "feature-off";
         if (!status.IsOpen) return "closed";
         if (setBy == SetByPrefix + today) return "tripped-today";
 

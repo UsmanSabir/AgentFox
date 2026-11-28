@@ -62,7 +62,7 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
     {
         var calendar = services.GetRequiredService<IMarketCalendar>();
         var status = calendar.GetStatus();
-        if (status.IsOpen) return ([], []);
+        if (status.IsOpen || !ProtectionFeatures.IsOn(services.GetService<ProtectionFeatures>())) return ([], []);
         var snapshot = services.GetRequiredService<TradingReconciliationState>().Current;
         if (!snapshot.Supported || !snapshot.Healthy) return ([], []);
         var held = snapshot.Positions.Where(p => p.Quantity > 0)

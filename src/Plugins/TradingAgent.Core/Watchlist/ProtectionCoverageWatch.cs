@@ -84,6 +84,9 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
     /// <summary>One pass. Internal for tests: returns the symbols newly alerted.</summary>
     internal async Task<IReadOnlyList<string>> RunOnceAsync(CancellationToken ct)
     {
+        // The alerts and proposed stops are part of the protection features (off by default); the report itself
+        // still answers GET /api/trading/protection/coverage.
+        if (!ProtectionFeatures.IsOn(services.GetService<ProtectionFeatures>())) return [];
         var report = await ReadAsync(services, ct);
         if (!report.Supported || !report.Healthy) return [];
         var options = services.GetRequiredService<IOptions<TradingAgentOptions>>().Value;
