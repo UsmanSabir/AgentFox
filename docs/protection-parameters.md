@@ -17,7 +17,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 
 | Parameter | Default | Unit | Settings key | Meaning |
 |---|---|---|---|---|
-| `ProtectiveStopPollMinutes` | `1` | minutes | — | Time between stop passes inside a session. |
+| `ProtectiveStopPollMinutes` | `3` | minutes | — | Time between stop passes inside a session. |
 | `ProtectiveStopLiveCoverage` | `Shadow` | Off / Shadow / On | — | Read coverage from the book order by order, re-placing a stop whose order left it mid-session. |
 | `ProtectiveStopPropagationSeconds` | `60` | seconds | — | After a placement, how long an order may be missing from the book and still count as covering. |
 | `ProtectiveStopAbsenceConfirmSeconds` | `60` | seconds | — | How long an order missing with no recorded reason must stay missing before it counts as gone. |

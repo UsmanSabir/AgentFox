@@ -81,13 +81,14 @@ public class TradingAgentOptions
     /// </para>
     ///
     /// <para>
-    /// One minute since 2026-11-28 (was three), because the pass is now also what notices a stop that left the
-    /// book mid-session — a halt cancels every resting order — and re-places it. One pass is one account snapshot
-    /// (five broker reads on TradeCast), so this roughly triples the stop worker's reads while a stop is open;
-    /// it reads nothing at all when none is, or outside a session.
+    /// Three minutes (owner, 2026-11-29: kept at three rather than the one minute tried on 2026-11-28). The pass is
+    /// also what notices a stop that left the book mid-session — a halt cancels every resting order — but a cancel
+    /// or rejection event already asks for a pass at once (premium OrderEventRouter), so the timer is the fallback.
+    /// One pass is one account snapshot (five broker reads on TradeCast); it reads nothing at all when no stop is
+    /// open, or outside a session.
     /// </para>
     /// </summary>
-    public int ProtectiveStopPollMinutes { get; set; } = 1;
+    public int ProtectiveStopPollMinutes { get; set; } = 3;
 
     /// <summary>
     /// Seconds after a placement during which a stop's order counts as covering even though the book does not
