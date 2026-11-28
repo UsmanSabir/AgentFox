@@ -88,12 +88,18 @@ public sealed class ExitRuleWorker : BackgroundService
         using var scope = _scopes.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
         if (repository is not IPositionPlanStore store) return [];
-        var plans = (await store.GetPositionPlansAsync(ct)).Where(p => held.ContainsKey(p.Symbol)).ToList();
-        if (plans.Count == 0) return [];
+
+        // Every holding is evaluated (plan step 11): one without a plan is INVESTMENT, the owner's default for manual buys
+        // and existing holdings. Each plan is read under its mode (PositionModes.Apply).
+        var options = _options.Value;
+        var saved = (await store.GetPositionPlansAsync(ct)).ToDictionary(p => p.Symbol, StringComparer.OrdinalIgnoreCase);
+        var plans = held.Keys
+            .Select(symbol => PositionModes.Apply(saved.GetValueOrDefault(symbol) ?? new PositionPlan { Symbol = symbol }, options))
+            .ToList();
 
         var status = _calendar.GetStatus();
         var today = DateOnly.FromDateTime(status.PktNow);
-        var fired = new List<(ExitCandidate Candidate, decimal Reference, string Key)>();
+        var fired = new List<(ExitCandidate Candidate, decimal Reference, string Key, decimal Fraction)>();
 
         if (status.IsOpen)
         {
@@ -108,7 +114,10 @@ public sealed class ExitRuleWorker : BackgroundService
                 var trigger = stops.Where(s => s.State == "active" && s.Symbol.Equals(plan.Symbol, StringComparison.OrdinalIgnoreCase))
                     .Select(s => (decimal?)s.StopTrigger).Max();
                 if (trigger is { } t && ExitRules.Gap(plan, t, q.Current!.Value) is { } gap)
-                    fired.Add((gap, q.Current.Value, key));
+                {
+                    if (PositionModes.Effective(plan) == PositionModes.Investment) await ThesisAlertAsync(plan, gap);
+                    else fired.Add((gap, q.Current.Value, key, 1m));
+                }
             }
         }
         else
@@ -121,21 +130,52 @@ public sealed class ExitRuleWorker : BackgroundService
                 var settled = closes[^1];
                 var key = $"{plan.Symbol}:{settled.Date:yyyyMMdd}";
                 if (!_done.Add(key)) continue;
+                var investment = PositionModes.Effective(plan) == PositionModes.Investment;
 
-                if (ExitRules.ClosingPrice(plan, settled) is { } closing) fired.Add((closing, settled.Close, "closing:" + key));
-                if (ExitRules.RelativeStrength(plan, closes, index) is { } rs) fired.Add((rs, settled.Close, "rs:" + key));
+                if (ExitRules.ClosingPrice(plan, settled) is { } closing)
+                {
+                    if (investment) await ThesisAlertAsync(plan, closing);
+                    else fired.Add((closing, settled.Close, "closing:" + key, 1m));
+                }
+                if (ExitRules.RelativeStrength(plan, closes, index) is { } rs) fired.Add((rs, settled.Close, "rs:" + key, 1m));
                 if (ExitRules.TimeStop(plan, settled.Date, closes) is { } time)
                 {
-                    if (time.Exit) fired.Add((time.Candidate, settled.Close, "time:" + key));
+                    if (time.Exit) fired.Add((time.Candidate, settled.Close, "time:" + key, 1m));
                     else await NotifyAsync($"⏳ **Time stop — {plan.Symbol}**\n• {time.Candidate.Reason}\n"
                         + "_Flag only: nothing is proposed. Set the time stop to exit in the position plan to have one proposed._");
+                }
+
+                if (investment)
+                {
+                    var weekly = PositionModes.WeeklyCloses(closes, today);
+                    if (weekly.Count > 0
+                        && PositionModes.WeeklyCloseBelowAverage(plan.Symbol, weekly, options.InvestmentMode.WeeklyAverageWeeks) is { } week
+                        && _done.Add($"weekly:{plan.Symbol}:{weekly[^1].Date:yyyyMMdd}"))
+                        fired.Add((week, settled.Close, $"weekly:{plan.Symbol}:{weekly[^1].Date:yyyyMMdd}", 1m));
+                }
+                else if (PositionModes.VolumeClimax(plan.Symbol, closes, options.TradeMode) is { } climax)
+                {
+                    fired.Add((climax, settled.Close, "climax:" + key, options.TradeMode.VolumeClimaxExitPct / 100m));
                 }
             }
         }
 
-        foreach (var (candidate, reference, key) in fired)
-            await ApplyAsync(repository, candidate, held[candidate.Symbol], reference, key, action, ct);
+        foreach (var (candidate, reference, key, fraction) in fired)
+        {
+            var all = held[candidate.Symbol];
+            var quantity = fraction >= 1m ? all : Math.Max(1, (int)Math.Floor(all * fraction));
+            await ApplyAsync(repository, candidate, Math.Min(all, quantity), reference, key, action, ct);
+        }
         return fired.Select(f => f.Candidate).ToList();
+    }
+
+    /// <summary>INVESTMENT: a rule firing is a reason to re-read the thesis, not a sale (owner: thesis-break alerts only).</summary>
+    private Task ThesisAlertAsync(PositionPlan plan, ExitCandidate exit)
+    {
+        _logger.LogInformation("[ExitRules] Thesis check for {Symbol} ({Rule}): {Why}", plan.Symbol, exit.Rule, exit.Reason);
+        return NotifyAsync($"🧭 **Thesis check — {plan.Symbol}**\n• {exit.Reason}\n"
+            + (string.IsNullOrWhiteSpace(plan.Thesis) ? "" : $"• Your thesis: {plan.Thesis}\n")
+            + "_An INVESTMENT position: nothing is proposed. Re-read the thesis; sell by hand if it no longer holds._");
     }
 
     private async Task ApplyAsync(ITradingRepository repository, ExitCandidate exit, int quantity, decimal reference,

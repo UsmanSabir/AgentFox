@@ -1,0 +1,274 @@
+using System.Globalization;
+using System.Text.Json;
+using AgentFox.Plugins.Interfaces;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using TradingAgent.AhlAnalytics;
+using TradingAgent.Analysis;
+using TradingAgent.Config;
+using TradingAgent.Market;
+using TradingAgent.Persistence;
+using TradingAgent.Reconciliation;
+using TradingAgent.Research;
+
+namespace TradingAgent.Watchlist;
+
+/// <summary>
+/// The TRADE / INVESTMENT advice of plan step 11, once per settled session while the market is shut:
+///
+/// <list type="bullet">
+/// <item><b>Stop advice</b> (<see cref="PositionModes.AdviseStop"/>): the level the position's mode would like, up-only.
+/// Written to the decision log and alerted when it changes; the owner applies it with the stop-move endpoint.</item>
+/// <item><b>Pre-event</b>: <see cref="PreEventOptions.TradingDaysBefore"/> trading days before an SBP MPS, a budget, an
+/// IMF review (from <c>macro-events.yaml</c>) or a held company's results (board meetings from the analytics feed).
+/// TRADE: a trade PROPOSAL to sell <see cref="PreEventOptions.TradeTrimPct"/>% and the stop tightening in words.
+/// INVESTMENT: an alert only.</item>
+/// </list>
+///
+/// <para>
+/// Never places, moves or cancels an order: every output is a proposal a person approves, an alert, or a decision-log
+/// row (owner, 2026-11-28: step 11 is proposal-only). With <c>ExitRulesAction</c> Off no proposal is written; alerts and
+/// decision-log rows still are.
+/// </para>
+/// </summary>
+public sealed class PositionModeWorker(IServiceProvider services, ILogger<PositionModeWorker> logger) : BackgroundService
+{
+    internal const string StopRule = "position-mode-stop";
+    internal const string PreEventRule = "pre-event";
+
+    private readonly Dictionary<string, decimal> _lastAdvised = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _done = [];
+    private DateOnly? _advisedFor;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try { await Task.Delay(TimeSpan.FromMinutes(3), stoppingToken); }
+        catch (OperationCanceledException) { return; }
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try { await RunOnceAsync(stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+            catch (Exception ex) { logger.LogWarning(ex, "[PositionModes] Pass failed; trying again later."); }
+            try { await Task.Delay(TimeSpan.FromMinutes(15), stoppingToken); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    /// <summary>One pass: nothing while the market is open or the account read is unhealthy. Internal for tests.</summary>
+    internal async Task<(IReadOnlyList<StopAdvice> Advice, IReadOnlyList<string> PreEvent)> RunOnceAsync(CancellationToken ct)
+    {
+        var calendar = services.GetRequiredService<IMarketCalendar>();
+        var status = calendar.GetStatus();
+        if (status.IsOpen) return ([], []);
+        var snapshot = services.GetRequiredService<TradingReconciliationState>().Current;
+        if (!snapshot.Supported || !snapshot.Healthy) return ([], []);
+        var held = snapshot.Positions.Where(p => p.Quantity > 0)
+            .ToDictionary(p => p.Symbol, p => (int)Math.Floor(p.Quantity), StringComparer.OrdinalIgnoreCase);
+        if (held.Count == 0) return ([], []);
+
+        var options = services.GetRequiredService<IOptions<TradingAgentOptions>>().Value;
+        var today = DateOnly.FromDateTime(status.PktNow);
+        using var scope = services.CreateScope();
+        var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
+        var saved = repository is IPositionPlanStore store
+            ? (await store.GetPositionPlansAsync(ct)).ToDictionary(p => p.Symbol, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, PositionPlan>(StringComparer.OrdinalIgnoreCase);
+        var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct)).Where(s => s.State == "active").ToList();
+
+        var psx = services.GetRequiredService<PsxDataClient>();
+        var analysis = services.GetService<CandleAnalysisService>();
+        var readings = new Dictionary<string, Reading>(StringComparer.OrdinalIgnoreCase);
+        async Task<Reading> ReadAsync(string symbol)
+        {
+            if (readings.TryGetValue(symbol, out var known)) return known;
+            var closes = await psx.GetEodClosesAsync(symbol, 260, ct);
+            decimal? atr = null;
+            if (analysis is not null)
+            {
+                try
+                {
+                    var read = await analysis.AnalyzeAsync(symbol, PsxCandle.DailyIntervalMinutes, includeLive: false, ct: ct);
+                    atr = read.Snapshot.Atr14 is > 0m ? read.Snapshot.Atr14 : null;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogDebug(ex, "[PositionModes] No ATR for {Symbol}.", symbol); }
+            }
+            return readings[symbol] = new Reading(closes, atr);
+        }
+
+        var advice = new List<StopAdvice>();
+        var settledDay = today;
+        if (_advisedFor != settledDay)
+        {
+            foreach (var symbol in held.Keys)
+            {
+                var plan = saved.GetValueOrDefault(symbol) ?? new PositionPlan { Symbol = symbol };
+                var reading = await ReadAsync(symbol);
+                if (reading.Closes.Count == 0) continue;
+                var trigger = stops.Where(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase))
+                    .Select(s => (decimal?)s.StopTrigger).Max();
+                var last = reading.Closes[^1].Close;
+                var highest = plan.OpenedOn is { } opened
+                    ? reading.Closes.Where(c => c.Date >= opened).Select(c => (decimal?)c.Close).Max()
+                    : plan.HighestClose;
+                var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
+                var investmentLevel = PositionModes.InvestmentCatastrophicLevel(
+                    weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct);
+
+                if (PositionModes.AdviseStop(plan, trigger, last, reading.Atr, highest, investmentLevel, options) is not { } a) continue;
+                if (_lastAdvised.TryGetValue(symbol, out var before) && before == a.Level) continue;   // said already
+                _lastAdvised[symbol] = a.Level;
+                advice.Add(a);
+                await RecordAsync(repository, StopRule, symbol, trigger is { } t ? $"stop {t:0.##}" : "no stop",
+                    $"{a.Kind} {a.Level:0.##}", $"{PositionModes.Effective(plan)}: {a.Reason}.", ct);
+                await NotifyAsync($"🛡️ **Stop advice — {symbol}** ({PositionModes.Effective(plan)})\n"
+                    + $"• {(trigger is { } tt ? $"Raise the stop from {tt:0.##} to {a.Level:0.##}" : $"Place a stop at {a.Level:0.##}")}: {a.Reason}.\n"
+                    + "_Advice only: nothing was changed. Apply it from the stop, or leave the stop where it is._");
+            }
+            _advisedFor = settledDay;
+        }
+
+        var preEvent = await PreEventAsync(repository, calendar, options, held, saved, stops, ReadAsync, today, ct);
+        return (advice, preEvent);
+    }
+
+    private sealed record Reading(IReadOnlyList<PsxEodClose> Closes, decimal? Atr);
+
+    private async Task<IReadOnlyList<string>> PreEventAsync(ITradingRepository repository, IMarketCalendar calendar,
+        TradingAgentOptions options, Dictionary<string, int> held, Dictionary<string, PositionPlan> saved,
+        List<ProtectiveStop> stops, Func<string, Task<Reading>> readAsync, DateOnly today, CancellationToken ct)
+    {
+        var pre = options.PreEvent;
+        if (pre.TradingDaysBefore <= 0) return [];
+
+        var events = new List<MarketEvent>(ReadMacroEvents(pre.MacroEventsPath));
+        if (pre.IncludeResults && services.GetService<AhlAnalyticsClient>() is { } ahl)
+        {
+            try { events.AddRange(ResultsEvents(await ahl.GetBoardMeetingsAsync(ct), held.Keys)); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogDebug(ex, "[PositionModes] No board meetings read."); }
+        }
+
+        var proposeAllowed = ExitRulesAction(options) != ExitRuleAction.Off;
+        var handled = new List<string>();
+        foreach (var e in events.Where(e => PositionModes.PreEventDue(today, e, pre.TradingDaysBefore, calendar.IsTradingDay)))
+        {
+            foreach (var symbol in e.Symbol is { } only ? held.Keys.Where(k => k.Equals(only, StringComparison.OrdinalIgnoreCase)) : held.Keys)
+            {
+                var key = $"{PreEventRule}:{symbol}:{e.Kind}:{e.Date:yyyyMMdd}";
+                if (!_done.Add(key)) continue;
+                handled.Add(key);
+                var plan = saved.GetValueOrDefault(symbol) ?? new PositionPlan { Symbol = symbol };
+                var mode = PositionModes.Effective(plan);
+                var what = $"{e.Title} on {e.Date:ddd d MMM}";
+
+                if (mode == PositionModes.Investment)
+                {
+                    await RecordAsync(repository, PreEventRule, symbol, "hold", "alert", $"INVESTMENT: {what}.", ct);
+                    await NotifyAsync($"📅 **{e.Title} ahead — {symbol}**\n• {what}. An INVESTMENT position: nothing is proposed."
+                        + (string.IsNullOrWhiteSpace(plan.Thesis) ? "" : $"\n• Your thesis: {plan.Thesis}"));
+                    continue;
+                }
+
+                var reading = await readAsync(symbol);
+                var last = reading.Closes.Count > 0 ? reading.Closes[^1].Close : (decimal?)null;
+                var trim = Math.Max(1, (int)Math.Floor(held[symbol] * pre.TradeTrimPct / 100m));
+                var trigger = stops.Where(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)).Select(s => (decimal?)s.StopTrigger).Max();
+                var tighten = TightenTo(last, reading.Atr, trigger, pre.TradeTightenStopAtrMultiple);
+                var tightenText = tighten is { } level ? $"tighten the stop to {level:0.##}"
+                    : pre.TradeTightenStopAtrMultiple is null ? "tighten the stop (no level is configured: PreEvent.TradeTightenStopAtrMultiple)"
+                    : "the stop is already at least as tight as the configured level";
+
+                string proposal = "not proposed (exit rules are Off)";
+                if (proposeAllowed && last is > 0)
+                {
+                    var limit = Math.Round(last.Value * (1m - options.StopLimitOffsetPct / 100m), 2, MidpointRounding.AwayFromZero);
+                    var json = JsonSerializer.Serialize(new
+                    {
+                        orders = new[] { new { action = "SELL", symbol, quantity = trim, price = limit, order_type = "LIMIT" } },
+                        source_message = key,
+                        rationale = $"pre-event: {what}; trim {pre.TradeTrimPct:0.#}% and {tightenText}."
+                    });
+                    var policy = services.GetService<TradingPolicyProvider>()?.Current().Version ?? "";
+                    proposal = await repository.CreateProposalAsync(key, json, policy, ct);
+                }
+                await RecordAsync(repository, PreEventRule, symbol, "hold", $"trim {trim} · {tightenText}", $"TRADE: {what}; proposal {proposal}.", ct);
+                await NotifyAsync($"📅 **{e.Title} ahead — {symbol}**\n• {what}.\n• Proposed: SELL {trim:N0} ({pre.TradeTrimPct:0.#}%), and {tightenText}.\n"
+                    + "_Nothing is sold until you approve the proposal._");
+            }
+        }
+        return handled;
+    }
+
+    /// <summary>The pre-event stop: last close − k × ATR, up-only against the current stop. Null without k, ATR or a close.</summary>
+    internal static decimal? TightenTo(decimal? lastClose, decimal? atr, decimal? currentTrigger, decimal? k)
+    {
+        if (k is not { } multiple || multiple <= 0 || atr is not { } a || a <= 0 || lastClose is not { } last || last <= 0) return null;
+        var level = Math.Round(last - multiple * a, 2, MidpointRounding.AwayFromZero);
+        return level > 0 && level < last && (currentTrigger is not { } t || level > t) ? level : null;
+    }
+
+    /// <summary>Results dates of held companies from the analytics feed's upcoming board meetings. Unparseable rows are skipped.</summary>
+    internal static IEnumerable<MarketEvent> ResultsEvents(IEnumerable<AhlAnnouncement> meetings, IEnumerable<string> held)
+    {
+        var symbols = new HashSet<string>(held, StringComparer.OrdinalIgnoreCase);
+        foreach (var m in meetings)
+        {
+            if (m.Symbol is not { Length: > 0 } symbol || !symbols.Contains(symbol)) continue;
+            var details = AhlAnnouncementDetails.Parse(m.Details);
+            var raw = details.GetValueOrDefault("datetime") ?? m.Date;
+            if (raw is null || raw.Length < 10
+                || !DateOnly.TryParseExact(raw[..10], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+                continue;
+            var agenda = details.GetValueOrDefault("agenda");
+            yield return new MarketEvent(date, "RESULTS",
+                $"{symbol} results{(string.IsNullOrWhiteSpace(agenda) ? "" : $" ({agenda})")}", symbol.ToUpperInvariant());
+        }
+    }
+
+    private IReadOnlyList<MarketEvent> ReadMacroEvents(string configured)
+    {
+        try
+        {
+            var root = services.GetService<IConfiguration>()?.GetSection("Workspaces").Get<string[]>()
+                ?.FirstOrDefault(w => !string.IsNullOrWhiteSpace(w));
+            var path = Path.IsPathRooted(configured) ? configured
+                : Path.Combine(string.IsNullOrWhiteSpace(root) ? AppContext.BaseDirectory : Path.GetFullPath(root), configured);
+            if (!File.Exists(path)) return [];
+            var problems = new List<string>();
+            var events = PositionModes.ParseMacroEvents(File.ReadAllText(path), problems);
+            foreach (var p in problems) logger.LogWarning("[PositionModes] {Path}: {Problem}", path, p);
+            return events;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "[PositionModes] The macro calendar could not be read; no macro events this pass.");
+            return [];
+        }
+    }
+
+    private ExitRuleAction ExitRulesAction(TradingAgentOptions options)
+    {
+        var runtime = services.GetService<AgentFox.Plugins.PluginConfigManager>()?.GetConfig("trading-agent");
+        return runtime is not null && runtime.TryGetValue("exitRulesAction", out var raw)
+               && Enum.TryParse<ExitRuleAction>(raw?.ToString(), ignoreCase: true, out var chosen)
+            ? chosen
+            : options.ExitRulesAction;
+    }
+
+    private async Task RecordAsync(ITradingRepository repository, string rule, string symbol, string current, string proposed,
+        string detail, CancellationToken ct)
+    {
+        if (repository is not IRuleShadowLog log) return;
+        try { await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, rule, symbol, null, current, proposed, detail), ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "[PositionModes] Decision-log row not written."); }
+    }
+
+    private async Task NotifyAsync(string message)
+    {
+        if (services.GetService<IUserNotifier>() is not { } notifier) return;
+        try { await notifier.NotifyAsync(message, TradingTopics.ExitRule); }
+        catch (Exception ex) { logger.LogWarning(ex, "[PositionModes] Could not deliver the alert."); }
+    }
+}
