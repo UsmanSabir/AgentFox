@@ -117,10 +117,12 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         MonitorTechnicalReadings? technicals = null,
         IArmedOrderFireCheck? fireCheck = null,
         TradingAgent.Market.IMarketPhase? marketPhase = null,
-        TradingAgent.Reconciliation.TradingReconciliationState? reconciliation = null)
+        TradingAgent.Reconciliation.TradingReconciliationState? reconciliation = null,
+        TradingPolicyProvider? policy = null)
     {
         _marketPhase = marketPhase;
         _reconciliation = reconciliation;
+        _policy = policy;
         _recentPrices = recentPrices ?? new RecentPriceWindow();
         _conditions = conditions;
         _fireCheck = fireCheck;
@@ -661,7 +663,10 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
 
             // Reconcile first, act second (plan step 6): nothing fires before this process has read the account once.
             // A restart mid-session otherwise judged armed orders against a position nobody had looked at yet.
-            if (_reconciliation is { HasBeenHealthy: false })
+            // Live modes only: a Paper or Shadow order never reaches the broker (ReadinessApplies). Without the
+            // policy (a test host) the gate applies, the safe side.
+            if (_reconciliation is { HasBeenHealthy: false }
+                && (_policy is null || TradingAgent.Reconciliation.TradingReconciliationState.ReadinessApplies(_policy.Current().ExecutionMode)))
             {
                 if (!_notReadyReported)
                 {
@@ -1468,6 +1473,7 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
 
     private readonly TradingAgent.Market.IMarketPhase? _marketPhase;
     private readonly TradingAgent.Reconciliation.TradingReconciliationState? _reconciliation;
+    private readonly TradingPolicyProvider? _policy;
     private bool _notReadyReported;
 
     /// <summary>
