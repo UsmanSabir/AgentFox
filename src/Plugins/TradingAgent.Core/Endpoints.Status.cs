@@ -243,6 +243,13 @@ public sealed partial class TradingCoreEndpoints
         // heartbeat pushes to the fleet watchdog.
         trading.MapGet("/health", (TradingHealthReporter reporter) => Results.Ok(reporter.Report()));
 
+        // Operator access (owner P0, 2026-11-28): every time the hosting operator read this account's data, and why.
+        trading.MapGet("/operator-reads", (IOptions<TradingAgentOptions> options, IConfiguration configuration) =>
+        {
+            var path = OperatorReads.PathFor(options, configuration);
+            return Results.Ok(new { hosted = File.Exists(path), reads = OperatorReads.Read(path) });
+        });
+
         // Daily loss (plan step 8): the guard's last check, and the limit, which the owner may change (Settings overlay).
         trading.MapGet("/daily-loss", (HttpContext http) =>
             http.RequestServices.GetService<TradingAgent.Risk.DailyLossGuard>() is { } guard
