@@ -116,9 +116,11 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         IArmedOrderConditionEvaluator? conditions = null,
         MonitorTechnicalReadings? technicals = null,
         IArmedOrderFireCheck? fireCheck = null,
-        TradingAgent.Market.IMarketPhase? marketPhase = null)
+        TradingAgent.Market.IMarketPhase? marketPhase = null,
+        TradingAgent.Reconciliation.TradingReconciliationState? reconciliation = null)
     {
         _marketPhase = marketPhase;
+        _reconciliation = reconciliation;
         _recentPrices = recentPrices ?? new RecentPriceWindow();
         _conditions = conditions;
         _fireCheck = fireCheck;
@@ -656,6 +658,20 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
             // reopen a local backstop waits out the settling minutes unless the price is below its catastrophic
             // level (owner, 2026-11-28). Shadow records what would have been held and fires as before.
             if (await HaltHoldAsync(order, price, ct)) continue;
+
+            // Reconcile first, act second (plan step 6): nothing fires before this process has read the account once.
+            // A restart mid-session otherwise judged armed orders against a position nobody had looked at yet.
+            if (_reconciliation is { HasBeenHealthy: false })
+            {
+                if (!_notReadyReported)
+                {
+                    _notReadyReported = true;
+                    _logger.LogWarning(
+                        "[ArmedOrders] {ArmedId} ({Symbol}) met its trigger, but the broker account has not been read "
+                        + "successfully since start; nothing fires until it is.", order.ArmedId, order.Symbol);
+                }
+                continue;
+            }
 
             // A backstop is not an ordinary armed order: it exists to cover the window where the
             // native stop does not, and must stand down the moment that stop is resting. Skipping
@@ -1451,6 +1467,8 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
     }
 
     private readonly TradingAgent.Market.IMarketPhase? _marketPhase;
+    private readonly TradingAgent.Reconciliation.TradingReconciliationState? _reconciliation;
+    private bool _notReadyReported;
 
     /// <summary>
     /// Why this armed order must not fire in this market phase, or null. Halted holds everything. Just after a reopen
