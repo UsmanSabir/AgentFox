@@ -168,7 +168,8 @@ public sealed partial class TradingCoreEndpoints
             var plan = body.Plan with
             {
                 Symbol = symbol.Trim().ToUpperInvariant(),
-                Mode = (body.Plan.Mode ?? "TRADE").Trim().ToUpperInvariant(),
+                // Unset stays unset: the mode then follows the position's origin (PositionModes.Effective).
+                Mode = string.IsNullOrWhiteSpace(body.Plan.Mode) ? null : body.Plan.Mode.Trim().ToUpperInvariant(),
                 UpdatedBy = http.User.Identity?.Name ?? "trading-dashboard"
             };
             if (PositionPlans.Validate(plan) is { Count: > 0 } problems)

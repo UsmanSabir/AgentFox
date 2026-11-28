@@ -279,6 +279,8 @@ public sealed class TradingAgentRuntime
         // Position-plan exit rules (plan step 10): proposal-only unless the user opts in to Act.
         services.AddSingleton<TradingAgent.Watchlist.ExitRuleWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.ExitRuleWorker>());
+        services.AddSingleton<TradingAgent.Watchlist.PositionModeWorker>();
+        services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.PositionModeWorker>());
 
         // Halt detection (plan step 5). One instance, read by the stop worker and the armed-order monitor through
         // IMarketPhase; Shadow by default (TradingAgentOptions.MarketHaltHandling).

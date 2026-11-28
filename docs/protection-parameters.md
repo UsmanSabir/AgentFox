@@ -34,6 +34,32 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 | `CorporateActionStops` | `Propose` | Off / Propose / Act | — | On an ex-date, propose (or make) the stop adjustment for a dividend or bonus; rights are only flagged. |
 | `LowerLockQueueEnabled` | `false` | true / false | — | Re-queue a stranded stop at the lower circuit when the stock locks there. Off until the broker confirms. |
 
+## Position modes
+
+| Parameter | Default | Unit | Settings key | Meaning |
+|---|---|---|---|---|
+| `TradeMode.InitialStopAtrMultiple` | `2` | × ATR14 below entry | — | TRADE: the stop proposed when a position has none. |
+| `TradeMode.BreakEvenAtR` | `1.5` | R | — | TRADE: the stop is proposed at the entry once the highest close reaches this. |
+| `TradeMode.TrailAtrMultiple` | `2.5` | × ATR14 below the highest close | — | TRADE: the trail, on settled closes, proposed up-only. |
+| `TradeMode.TimeStopWeeks` | `(empty)` | weeks | — | TRADE: no close at +1R within this many weeks is flagged. Empty = waits for a value; a plan's own still applies. |
+| `TradeMode.RelativeStrengthExit` | `true` | true / false | — | TRADE: the relative-strength exit against the KSE-100. |
+| `TradeMode.VolumeClimax` | `true` | true / false | — | TRADE: the volume-climax exit. |
+| `TradeMode.VolumeClimaxDropPct` | `3` | % from the previous close | — | Volume climax: the fall that can fire it. |
+| `TradeMode.VolumeClimaxAdvMultiple` | `2` | × 20-session average volume | — | Volume climax: the volume that can fire it. |
+| `TradeMode.VolumeClimaxExitPct` | `50` | % of the position | — | Volume climax: the share proposed for sale. |
+| `InvestmentMode.CatastrophicBelowHighestWeeklyClosePct` | `15` | % below the highest weekly close | — | INVESTMENT: the catastrophic stop, proposed up-only. |
+| `InvestmentMode.WeeklyAverageWeeks` | `40` | weeks | — | INVESTMENT: a weekly close below this average proposes an exit (first close below only). |
+
+## Pre-event
+
+| Parameter | Default | Unit | Settings key | Meaning |
+|---|---|---|---|---|
+| `PreEvent.TradingDaysBefore` | `2` | trading days | — | How far ahead of an event to propose or alert. 0 = off. |
+| `PreEvent.TradeTrimPct` | `25` | % of the position | — | TRADE: the share proposed for sale ahead of the event. |
+| `PreEvent.TradeTightenStopAtrMultiple` | `(empty)` | × ATR14 below the last close | — | TRADE: the tightened stop proposed ahead of the event. Empty = the alert asks for it without a number. |
+| `PreEvent.MacroEventsPath` | `trading/macro-events.yaml` | path | — | The macro calendar (SBP MPS, budget, IMF review), relative to the workspace. |
+| `PreEvent.IncludeResults` | `true` | true / false | — | Include held companies' results dates. |
+
 ## Halts
 
 | Parameter | Default | Unit | Settings key | Meaning |

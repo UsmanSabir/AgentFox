@@ -10,7 +10,8 @@ using TradingAgent.Config;
 namespace TradingAgent.Research;
 
 /// <summary>One end-of-day close: the PKT trading date and the closing price (index points for an index).</summary>
-public sealed record PsxEodClose(DateOnly Date, decimal Close);
+/// <param name="Volume">Shares traded that session; 0 when the source gave none (callers treat 0 as unknown).</param>
+public sealed record PsxEodClose(DateOnly Date, decimal Close, long Volume = 0);
 
 /// <summary>
 /// Price/volume summary for one symbol computed from the PSX data portal's EOD and intraday
@@ -220,7 +221,11 @@ public sealed partial class PsxDataClient
                 DateTimeOffset.FromUnixTimeSeconds(ts).ToOffset(TimeSpan.FromHours(5)).DateTime);
             return eod.Where(p => p.Price > 0)
                 .GroupBy(p => PktDay(p.Ts))
-                .Select(g => new PsxEodClose(g.Key, g.OrderByDescending(p => p.Ts).First().Price))
+                .Select(g =>
+                {
+                    var last = g.OrderByDescending(p => p.Ts).First();
+                    return new PsxEodClose(g.Key, last.Price, last.Volume);
+                })
                 .OrderByDescending(c => c.Date)
                 .Take(sessions)
                 .OrderBy(c => c.Date)

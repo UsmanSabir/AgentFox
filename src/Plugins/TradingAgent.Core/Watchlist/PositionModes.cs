@@ -1,0 +1,243 @@
+using System.Globalization;
+using TradingAgent.Config;
+using TradingAgent.Research;
+
+namespace TradingAgent.Watchlist;
+
+/// <summary>A stop level a rule would like, and why. Advice only: a person applies it through the stop-move endpoint.</summary>
+/// <param name="Kind"><c>initial</c>, <c>break-even</c>, <c>trail</c>, <c>catastrophic</c> or <c>pre-event</c>.</param>
+public sealed record StopAdvice(string Kind, string Symbol, decimal Level, string Reason);
+
+/// <summary>A dated event that can move a held stock: a macro event (no symbol) or a company's results.</summary>
+/// <param name="Kind"><c>SBP-MPS</c>, <c>BUDGET</c>, <c>IMF-REVIEW</c>, <c>RESULTS</c> or <c>OTHER</c>.</param>
+public sealed record MarketEvent(DateOnly Date, string Kind, string Title, string? Symbol = null);
+
+/// <summary>
+/// TRADE and INVESTMENT positions (plan step 11; owner values 2026-11-28). Pure, for tests; every output is a proposal or
+/// an alert, never an order.
+///
+/// <list type="bullet">
+/// <item><b>TRADE</b>: initial stop 2 × ATR, break-even at +1.5R, trail 2.5 × ATR below the highest settled close; time
+/// stop, relative-strength exit and volume climax on.</item>
+/// <item><b>INVESTMENT</b>: a catastrophic stop 15% below the highest weekly close, an exit proposal on a weekly close
+/// below the 40-week average, and thesis-break ALERTS only — no time stop, no relative-strength exit, no ATR trail.</item>
+/// </list>
+///
+/// <para>
+/// <b>Which is which:</b> a plan's explicit mode wins; otherwise a position an agent strategy opened is TRADE (the
+/// strategy writes that mark when its entry fills) and everything else — manual buys and existing holdings — is
+/// INVESTMENT.
+/// </para>
+/// </summary>
+public static class PositionModes
+{
+    public const string Trade = "TRADE";
+    public const string Investment = "INVESTMENT";
+
+    /// <summary>The mode a position is run under: the plan's own, else INVESTMENT (a strategy marks its own TRADE).</summary>
+    public static string Effective(PositionPlan? plan) => plan?.Mode is { Length: > 0 } mode ? mode : Investment;
+
+    /// <summary>
+    /// The plan as the exit rules should read it under its mode: TRADE turns the relative-strength exit on and takes the
+    /// mode's time stop when the plan sets none; INVESTMENT turns both off, whatever the plan says.
+    /// </summary>
+    public static PositionPlan Apply(PositionPlan plan, TradingAgentOptions options) =>
+        Effective(plan) == Trade
+            ? plan with
+            {
+                RelativeStrengthExit = plan.RelativeStrengthExit || options.TradeMode.RelativeStrengthExit,
+                TimeStopWeeks = plan.TimeStopWeeks ?? options.TradeMode.TimeStopWeeks
+            }
+            : plan with { RelativeStrengthExit = false, TimeStopWeeks = null, TimeStopExits = false };
+
+    // ── TRADE: volume climax ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// Volume climax: the last settled session fell more than <c>dropPct</c> from the one before on more than
+    /// <c>advMultiple</c> × its 20-session average volume (the 20 sessions BEFORE it). Proposes selling
+    /// <c>exitPct</c> of the position. Unknown volumes (0) never fire.
+    /// </summary>
+    public static ExitCandidate? VolumeClimax(string symbol, IReadOnlyList<PsxEodClose> closes, TradeModeOptions trade)
+    {
+        if (!trade.VolumeClimax || closes.Count < 22) return null;
+        var last = closes[^1];
+        var previous = closes[^2];
+        var window = closes.Skip(closes.Count - 21).Take(20).ToList();
+        if (previous.Close <= 0 || last.Volume <= 0 || window.Any(c => c.Volume <= 0)) return null;
+
+        var changePct = (last.Close / previous.Close - 1m) * 100m;
+        var adv20 = (decimal)window.Average(c => c.Volume);
+        if (changePct >= -trade.VolumeClimaxDropPct || last.Volume <= trade.VolumeClimaxAdvMultiple * adv20) return null;
+
+        return new ExitCandidate("volume-climax", symbol,
+            $"{symbol} fell {-changePct:0.#}% on {last.Date:yyyy-MM-dd} on {last.Volume:N0} shares, "
+            + $"{last.Volume / adv20:0.#}× its 20-session average of {adv20:N0}: selling into a climax. "
+            + $"Proposes selling {trade.VolumeClimaxExitPct:0.#}% of the position.", AtNextOpen: true);
+    }
+
+    // ── INVESTMENT: weekly closes ────────────────────────────────────────────
+
+    /// <summary>
+    /// The close of every COMPLETED week (Monday-based), oldest first. A week is complete once a later week has a close,
+    /// or <paramref name="today"/> is past it, or its last close is a Friday on or before today.
+    /// </summary>
+    public static IReadOnlyList<PsxEodClose> WeeklyCloses(IReadOnlyList<PsxEodClose> daily, DateOnly today)
+    {
+        static DateOnly WeekStart(DateOnly d) => d.AddDays(-(((int)d.DayOfWeek + 6) % 7));
+        var weeks = daily.OrderBy(c => c.Date).GroupBy(c => WeekStart(c.Date)).Select(g => (Start: g.Key, Last: g.Last())).ToList();
+        var thisWeek = WeekStart(today);
+        return weeks.Where((w, i) => i < weeks.Count - 1 || w.Start < thisWeek
+                                      || (w.Last.Date.DayOfWeek == DayOfWeek.Friday && w.Last.Date <= today))
+            .Select(w => w.Last).ToList();
+    }
+
+    /// <summary>
+    /// The weekly-close rule: the last completed weekly close is below its <c>weeks</c>-week average and the week before
+    /// was at or above its own — the first close below, so a stock that stays below is proposed once, not every week.
+    /// Needs <c>weeks</c> + 1 completed weeks; fewer is unknown and never fires.
+    /// </summary>
+    public static ExitCandidate? WeeklyCloseBelowAverage(string symbol, IReadOnlyList<PsxEodClose> weekly, int weeks)
+    {
+        if (weeks < 2 || weekly.Count < weeks + 1) return null;
+        decimal Average(int end) => weekly.Skip(end - weeks + 1).Take(weeks).Average(c => c.Close);
+        var last = weekly.Count - 1;
+        var average = Average(last);
+        if (weekly[last].Close >= average || weekly[last - 1].Close < Average(last - 1)) return null;
+
+        return new ExitCandidate("weekly-average", symbol,
+            $"{symbol}'s weekly close {weekly[last].Close:0.##} (week of {weekly[last].Date:yyyy-MM-dd}) is below its "
+            + $"{weeks}-week average {average:0.##} for the first time.", AtNextOpen: true);
+    }
+
+    /// <summary>
+    /// The INVESTMENT catastrophic level: <c>pct</c>% below the highest completed weekly close since the position was
+    /// opened (all the weeks read, when the opening date is unknown). Null without a weekly close.
+    /// </summary>
+    public static decimal? InvestmentCatastrophicLevel(IReadOnlyList<PsxEodClose> weekly, DateOnly? openedOn, decimal pct)
+    {
+        var since = openedOn is { } o ? weekly.Where(w => w.Date >= o.AddDays(-6)).ToList() : weekly.ToList();
+        if (since.Count == 0 || pct is <= 0 or >= 100) return null;
+        return Math.Round(since.Max(w => w.Close) * (1m - pct / 100m), 2, MidpointRounding.AwayFromZero);
+    }
+
+    // ── Stop advice, both modes ──────────────────────────────────────────────
+
+    /// <summary>
+    /// The stop a position's mode would like, UP-ONLY: null unless it is above the current stop (or there is none) and
+    /// still below the last close. TRADE: with no stop, entry − 2 × ATR; with one, the higher of break-even (once the
+    /// highest close reached +1.5R) and highest close − 2.5 × ATR. INVESTMENT: the catastrophic level.
+    /// </summary>
+    public static StopAdvice? AdviseStop(PositionPlan plan, decimal? currentTrigger, decimal lastClose, decimal? atr14,
+        decimal? highestClose, decimal? investmentLevel, TradingAgentOptions options)
+    {
+        if (lastClose <= 0) return null;
+        var symbol = plan.Symbol;
+        StopAdvice? best = null;
+        void Consider(string kind, decimal level, string reason)
+        {
+            level = Math.Round(level, 2, MidpointRounding.AwayFromZero);
+            if (level <= 0 || level >= lastClose) return;
+            if (currentTrigger is { } t && level <= t) return;
+            if (best is null || level > best.Level) best = new StopAdvice(kind, symbol, level, reason);
+        }
+
+        if (Effective(plan) == Investment)
+        {
+            if (investmentLevel is { } level)
+                Consider("catastrophic", level, $"{options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct:0.#}% below "
+                    + $"{symbol}'s highest weekly close{(plan.OpenedOn is { } o ? $" since {o:yyyy-MM-dd}" : "")}");
+            return best;
+        }
+
+        var trade = options.TradeMode;
+        if (atr14 is not { } atr || atr <= 0) return null;
+        if (currentTrigger is null)
+        {
+            var basis = plan.EntryPrice ?? lastClose;
+            Consider("initial", basis - trade.InitialStopAtrMultiple * atr,
+                $"no stop protects {symbol}: {trade.InitialStopAtrMultiple:0.#} × ATR ({atr:0.##}) below "
+                + (plan.EntryPrice is null ? $"the last close {lastClose:0.##}" : $"the entry {basis:0.##}"));
+            return best;
+        }
+
+        var high = Math.Max(highestClose ?? lastClose, lastClose);
+        if (plan is { EntryPrice: { } entry, InitialStop: { } initial } && initial < entry
+            && high >= entry + trade.BreakEvenAtR * (entry - initial))
+            Consider("break-even", entry, $"{symbol}'s highest close {high:0.##} reached +{trade.BreakEvenAtR:0.#}R; the stop moves to the entry");
+        Consider("trail", high - trade.TrailAtrMultiple * atr,
+            $"{trade.TrailAtrMultiple:0.#} × ATR ({atr:0.##}) below {symbol}'s highest close {high:0.##}");
+        return best;
+    }
+
+    // ── Pre-event ────────────────────────────────────────────────────────────
+
+    /// <summary>Trading days strictly after <paramref name="today"/> up to and including <paramref name="date"/>.</summary>
+    public static int TradingDaysUntil(DateOnly today, DateOnly date, Func<DateOnly, bool> isTradingDay)
+    {
+        var n = 0;
+        for (var d = today.AddDays(1); d <= date && n < 60; d = d.AddDays(1))
+            if (isTradingDay(d)) n++;
+        return date <= today ? 0 : n;
+    }
+
+    /// <summary>
+    /// Due: the event is 1 to <c>daysBefore</c> trading days ahead (the owner's "2 trading days before", caught up a day
+    /// late if the agent was down; never on the day itself, when the move has already happened).
+    /// </summary>
+    public static bool PreEventDue(DateOnly today, MarketEvent e, int daysBefore, Func<DateOnly, bool> isTradingDay) =>
+        TradingDaysUntil(today, e.Date, isTradingDay) is var n && n >= 1 && n <= daysBefore;
+
+    /// <summary>
+    /// Reads <c>macro-events.yaml</c>: a list under <c>events:</c>, each item with <c>date</c> (yyyy-MM-dd), <c>kind</c>
+    /// and <c>title</c>. A deliberately small subset of YAML (no library); an item without a valid date is skipped and
+    /// reported in <paramref name="problems"/>.
+    /// </summary>
+    public static IReadOnlyList<MarketEvent> ParseMacroEvents(string text, List<string>? problems = null)
+    {
+        var events = new List<MarketEvent>();
+        Dictionary<string, string>? item = null;
+        void Flush()
+        {
+            if (item is null) return;
+            var date = item.GetValueOrDefault("date");
+            if (DateOnly.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d))
+                events.Add(new MarketEvent(d, (item.GetValueOrDefault("kind") ?? "OTHER").ToUpperInvariant(),
+                    item.GetValueOrDefault("title") ?? item.GetValueOrDefault("kind") ?? "Macro event"));
+            else problems?.Add($"An event without a valid date (yyyy-MM-dd) was skipped: '{date}'.");
+            item = null;
+        }
+
+        foreach (var raw in text.Replace("\r\n", "\n").Split('\n'))
+        {
+            var line = StripComment(raw).TrimEnd();
+            if (line.Trim().Length == 0 || line.Trim() == "events:") continue;
+            var trimmed = line.TrimStart();
+            if (trimmed.StartsWith("- ", StringComparison.Ordinal) || trimmed == "-")
+            {
+                Flush();
+                item = new(StringComparer.OrdinalIgnoreCase);
+                trimmed = trimmed.Length > 1 ? trimmed[2..] : "";
+                if (trimmed.Length == 0) continue;
+            }
+            if (item is null) continue;
+            var colon = trimmed.IndexOf(':');
+            if (colon <= 0) continue;
+            item[trimmed[..colon].Trim()] = trimmed[(colon + 1)..].Trim().Trim('"', '\'');
+        }
+        Flush();
+        return events.OrderBy(e => e.Date).ToList();
+    }
+
+    private static string StripComment(string line)
+    {
+        var quote = '\0';
+        for (var i = 0; i < line.Length; i++)
+        {
+            var c = line[i];
+            if (quote != '\0') { if (c == quote) quote = '\0'; continue; }
+            if (c is '"' or '\'') quote = c;
+            else if (c == '#' && (i == 0 || char.IsWhiteSpace(line[i - 1]))) return line[..i];
+        }
+        return line;
+    }
+}

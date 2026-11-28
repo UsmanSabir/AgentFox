@@ -180,6 +180,15 @@ public class TradingAgentOptions
     /// <summary>The dead-man's heartbeat to the fleet watchdog (plan step 7). Off unless a URL is set.</summary>
     public WatchdogOptions Watchdog { get; set; } = new();
 
+    /// <summary>What a TRADE position's rules use (plan step 11; owner values 2026-11-28). Proposals and alerts only.</summary>
+    public TradeModeOptions TradeMode { get; set; } = new();
+
+    /// <summary>What an INVESTMENT position's rules use (plan step 11; owner values 2026-11-28). Proposals and alerts only.</summary>
+    public InvestmentModeOptions InvestmentMode { get; set; } = new();
+
+    /// <summary>Proposals and alerts ahead of macro events and results (plan step 11).</summary>
+    public PreEventOptions PreEvent { get; set; } = new();
+
     /// <summary>
     /// Seconds between the first snapshot that misses a stop's order with no recorded reason (no cancel, no trade)
     /// and the later one that may conclude it is gone and re-place it. An order the activity log records as
@@ -872,4 +881,78 @@ public sealed class WatchdogOptions
 
     /// <summary>Seconds without any price from any source, inside a session, before the feed counts as silent. Default 120.</summary>
     public int FeedSilentSeconds { get; set; } = 120;
+}
+
+/// <summary>
+/// TRADE positions (plan step 11; owner, 2026-11-28): an agent strategy's own positions. Every value feeds a proposal or
+/// an alert; none places, moves or cancels an order by itself.
+/// </summary>
+public sealed class TradeModeOptions
+{
+    /// <summary>Initial stop, in ATR14 below the entry, proposed when a TRADE position has no stop. Default 2.</summary>
+    public decimal InitialStopAtrMultiple { get; set; } = 2m;
+
+    /// <summary>Once the highest settled close reaches entry + this many R, the stop is proposed at the entry. Default 1.5.</summary>
+    public decimal BreakEvenAtR { get; set; } = 1.5m;
+
+    /// <summary>Trail, in ATR14 below the highest settled close (closes, not intraday highs). Default 2.5.</summary>
+    public decimal TrailAtrMultiple { get; set; } = 2.5m;
+
+    /// <summary>
+    /// Time stop for TRADE positions: no settled close at +1R within this many weeks → flagged. The owner turned the time
+    /// stop ON for TRADE but gave no number of weeks, so it is EMPTY and the rule waits for one (a plan's own
+    /// <c>TimeStopWeeks</c> still applies).
+    /// </summary>
+    public int? TimeStopWeeks { get; set; }
+
+    /// <summary>Relative-strength exit against the KSE-100 for TRADE positions. Default on (owner).</summary>
+    public bool RelativeStrengthExit { get; set; } = true;
+
+    /// <summary>Volume-climax exit for TRADE positions. Default on (owner).</summary>
+    public bool VolumeClimax { get; set; } = true;
+
+    /// <summary>The settled session's fall, percent from the previous close, beyond which a climax can fire. Default 3.</summary>
+    public decimal VolumeClimaxDropPct { get; set; } = 3m;
+
+    /// <summary>The session's volume, as a multiple of the 20-session average before it, beyond which a climax can fire. Default 2.</summary>
+    public decimal VolumeClimaxAdvMultiple { get; set; } = 2m;
+
+    /// <summary>The share of the position a climax proposes selling, percent. Default 50.</summary>
+    public decimal VolumeClimaxExitPct { get; set; } = 50m;
+}
+
+/// <summary>
+/// INVESTMENT positions (plan step 11; owner, 2026-11-28): manual buys and existing holdings. No time stop, no
+/// relative-strength exit, no ATR trail; other rule firings arrive as thesis-break alerts.
+/// </summary>
+public sealed class InvestmentModeOptions
+{
+    /// <summary>The catastrophic stop, percent below the highest completed weekly close since the position opened. Default 15.</summary>
+    public decimal CatastrophicBelowHighestWeeklyClosePct { get; set; } = 15m;
+
+    /// <summary>A completed weekly close below this many weeks' average proposes an exit. Default 40.</summary>
+    public int WeeklyAverageWeeks { get; set; } = 40;
+}
+
+/// <summary>Ahead of an SBP monetary policy statement, the budget, an IMF review or a held company's results.</summary>
+public sealed class PreEventOptions
+{
+    /// <summary>How many trading days before the event to act. Default 2 (owner). 0 = off.</summary>
+    public int TradingDaysBefore { get; set; } = 2;
+
+    /// <summary>For a TRADE position: the share proposed for sale ahead of the event, percent. Default 25 (owner).</summary>
+    public decimal TradeTrimPct { get; set; } = 25m;
+
+    /// <summary>
+    /// For a TRADE position: the tightened stop proposed ahead of the event, in ATR14 below the last close (never below
+    /// the current stop). The owner asked for "tighten stop" without a level, so it is EMPTY: the alert then asks for the
+    /// stop to be tightened and proposes no number.
+    /// </summary>
+    public decimal? TradeTightenStopAtrMultiple { get; set; }
+
+    /// <summary>The macro calendar (SBP MPS, budget, IMF review), relative to the workspace. Missing = no macro events.</summary>
+    public string MacroEventsPath { get; set; } = "trading/macro-events.yaml";
+
+    /// <summary>Include held companies' results dates (board meetings from the analytics feed). Default on.</summary>
+    public bool IncludeResults { get; set; } = true;
 }

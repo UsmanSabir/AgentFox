@@ -17,8 +17,12 @@ public sealed record PositionPlan
     public required string Symbol { get; init; }
 
     /// <summary><c>TRADE</c> (ATR and trail rules) or <c>INVESTMENT</c> (a wide catastrophic stop, weekly-close and
-    /// thesis-break rules).</summary>
-    public string Mode { get; init; } = "TRADE";
+    /// thesis-break rules). Null = by origin (<see cref="PositionModes.Effective"/>): an agent strategy marks the
+    /// positions it opens TRADE; manual buys and existing holdings are INVESTMENT (owner, 2026-11-28).</summary>
+    public string? Mode { get; init; }
+
+    /// <summary>Why the position is held, in the owner's words. Shown with every INVESTMENT thesis-break alert.</summary>
+    public string? Thesis { get; init; }
 
     /// <summary>The price the position was entered at, for R.</summary>
     public decimal? EntryPrice { get; init; }
@@ -76,14 +80,14 @@ public sealed record PositionPlan
 
 public static class PositionPlans
 {
-    public static readonly IReadOnlyList<string> Modes = ["TRADE", "INVESTMENT"];
+    public static readonly IReadOnlyList<string> Modes = [PositionModes.Trade, PositionModes.Investment];
 
     /// <summary>Every problem with a plan, in words; empty when it may be saved.</summary>
     public static IReadOnlyList<string> Validate(PositionPlan plan)
     {
         var problems = new List<string>();
         if (string.IsNullOrWhiteSpace(plan.Symbol)) problems.Add("A symbol is required.");
-        if (!Modes.Contains(plan.Mode)) problems.Add("Mode must be TRADE or INVESTMENT.");
+        if (plan.Mode is not null && !Modes.Contains(plan.Mode)) problems.Add("Mode must be TRADE or INVESTMENT, or unset.");
         if (plan.EntryPrice is <= 0) problems.Add("The entry price must be positive.");
         if (plan.InitialStop is <= 0) problems.Add("The initial stop must be positive.");
         if (plan.EntryPrice is { } e && plan.InitialStop is { } s && s >= e)

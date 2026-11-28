@@ -1,0 +1,24 @@
+# macro-events.yaml — the macro calendar behind the pre-event rule (plan step 11).
+#
+# Copy to <workspace>/trading/macro-events.yaml (or set Plugins:TradingAgent:PreEvent:MacroEventsPath).
+# PreEvent.TradingDaysBefore trading days before each date (default 2):
+#   TRADE positions      → a trade PROPOSAL to sell PreEvent.TradeTrimPct (default 25%) and advice to tighten the stop
+#   INVESTMENT positions → an alert only
+# Nothing is ever sold without approval. A missing file means no macro events; a held company's results dates come
+# from the analytics feed on their own.
+#
+# Each item: date (yyyy-MM-dd, PKT), kind (SBP-MPS | BUDGET | IMF-REVIEW | OTHER), title.
+# An item without a valid date is skipped and logged, never guessed.
+#
+# This template carries NO real dates: fill them in from the SBP, Finance Division and IMF announcements.
+
+events:
+  # - date: 2027-01-26
+  #   kind: SBP-MPS
+  #   title: SBP monetary policy statement
+  # - date: 2027-06-10
+  #   kind: BUDGET
+  #   title: Federal budget
+  # - date: 2027-03-01
+  #   kind: IMF-REVIEW
+  #   title: IMF EFF review
