@@ -1,3 +1,4 @@
+using TradingAgent.Tools;
 namespace AgentFox.ChannelTests.Simulation;
 
 /// <summary>
@@ -340,6 +341,37 @@ public sealed class ProtectionScenarioTests
 
         Assert.AreEqual(2, h.Broker.PlacementCalls);
         Assert.AreEqual(100, h.Broker.RestingSells(Symbol).Single().Remaining);
+    }
+
+    /// <summary>
+    /// A chat order is a new instruction every time it is asked, even with the same words: a signal channel posts
+    /// "BUY OGDC 100" again the next day, and the chat tools' own duplicate filter only covers
+    /// <c>DuplicateWindowMinutes</c>. With the construction time out of the key (plan step 2), the message text as
+    /// the source answered the second order with a replay of the first, and nothing reached the broker (measured
+    /// 2026-11-29 with the text as the source). The tools now pass <see cref="ChatOrderSource"/>, one per call.
+    /// </summary>
+    [TestMethod]
+    public async Task AChatOrderAskedAgainWithTheSameWordsIsSentAgain()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        const string message = "BUY OGDC 100 at market";
+
+        var first = await h.Manager.ExecuteGroupsAsync([[Buy()]], ChatOrderSource.For(message));
+        var second = await h.Manager.ExecuteGroupsAsync([[Buy()]], ChatOrderSource.For(message));
+
+        Assert.IsTrue(first.Executed, first.Reason);
+        Assert.IsFalse(second.IsReplay, "the second chat order was answered with the first one's result");
+        Assert.AreEqual(2, h.Broker.PlacementCalls);
+    }
+
+    [TestMethod]
+    public void ChatOrderSource_IsNewPerCall_AndKeepsTheWords()
+    {
+        var a = ChatOrderSource.For("  BUY OGDC 100 ");
+        var b = ChatOrderSource.For("BUY OGDC 100");
+        Assert.AreNotEqual(a, b);
+        StringAssert.StartsWith(a, "chat:");
+        StringAssert.EndsWith(a, ":BUY OGDC 100");
     }
 
     /// <summary>The control for the key: separately built signals with the same timestamp were always replayed.</summary>

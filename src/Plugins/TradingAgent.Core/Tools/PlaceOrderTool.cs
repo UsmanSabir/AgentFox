@@ -300,12 +300,14 @@ public sealed class PlaceOrderTool : BaseTool
 
             // Bind this validated request to an immutable, one-time, expiring intent. TradingManager
             // recomputes the hash before submission, so any drift after this point is rejected.
-            var intent = ApprovalIntent.Create(groups, rawMessage, policy.Version,
+            // One source per call (ChatOrderSource): the same words asked again are a new order, not a replay.
+            var source = ChatOrderSource.For(rawMessage);
+            var intent = ApprovalIntent.Create(groups, source, policy.Version,
                 TimeSpan.FromSeconds(Math.Max(10, opts.ApprovalIntentTtlSeconds)));
             _intentRegistry.Register(intent);
 
             var execution = await _manager.ExecuteGroupsAsync(
-                groups, rawMessage,
+                groups, source,
                 ExecutionAuthorization.HostToolGate(intent: intent));
             if (!execution.Executed)
                 return ToolResult.Ok(Skipped(execution.Reason));
