@@ -45,18 +45,20 @@ public sealed class PositionModesTests
         Assert.AreEqual((2m, 1.5m, 2.5m), (t.InitialStopAtrMultiple, t.BreakEvenAtR, t.TrailAtrMultiple));
         Assert.IsTrue(t.RelativeStrengthExit && t.VolumeClimax);
         Assert.AreEqual((3m, 2m, 50m), (t.VolumeClimaxDropPct, t.VolumeClimaxAdvMultiple, t.VolumeClimaxExitPct));
-        Assert.IsNull(t.TimeStopWeeks, "the owner gave no number of weeks: it waits for one");
+        Assert.AreEqual(6, t.TimeStopWeeks, "owner: 6 weeks");
         Assert.AreEqual((15m, 40), (Options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, Options.InvestmentMode.WeeklyAverageWeeks));
         Assert.AreEqual((2, 25m), (Options.PreEvent.TradingDaysBefore, Options.PreEvent.TradeTrimPct));
-        Assert.IsNull(Options.PreEvent.TradeTightenStopAtrMultiple, "the owner gave no level: it waits for one");
+        Assert.AreEqual(1m, Options.PreEvent.TradeTightenStopAtrMultiple, "owner: 1 × ATR");
     }
 
     [TestMethod]
     public void TradeTurnsOnRelativeStrengthAndInvestmentTurnsOffTimeAndRelativeStrength()
     {
-        var trade = PositionModes.Apply(new PositionPlan { Symbol = "PPL", Mode = "TRADE", TimeStopWeeks = 6 }, Options);
+        var trade = PositionModes.Apply(new PositionPlan { Symbol = "PPL", Mode = "TRADE", TimeStopWeeks = 4 }, Options);
         Assert.IsTrue(trade.RelativeStrengthExit);
-        Assert.AreEqual(6, trade.TimeStopWeeks, "a plan's own weeks still apply");
+        Assert.AreEqual(4, trade.TimeStopWeeks, "a plan's own weeks win");
+        Assert.AreEqual(6, PositionModes.Apply(new PositionPlan { Symbol = "PPL", Mode = "TRADE" }, Options).TimeStopWeeks,
+            "otherwise the mode's 6 weeks");
 
         var investment = PositionModes.Apply(new PositionPlan
             { Symbol = "PPL", Mode = "INVESTMENT", RelativeStrengthExit = true, TimeStopWeeks = 6, TimeStopExits = true }, Options);

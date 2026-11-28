@@ -899,11 +899,10 @@ public sealed class TradeModeOptions
     public decimal TrailAtrMultiple { get; set; } = 2.5m;
 
     /// <summary>
-    /// Time stop for TRADE positions: no settled close at +1R within this many weeks → flagged. The owner turned the time
-    /// stop ON for TRADE but gave no number of weeks, so it is EMPTY and the rule waits for one (a plan's own
-    /// <c>TimeStopWeeks</c> still applies).
+    /// Time stop for TRADE positions: no settled close at +1R within this many weeks → flagged. Default 6 (owner,
+    /// 2026-11-28); a plan's own <c>TimeStopWeeks</c> wins. Empty = off for TRADE positions without one.
     /// </summary>
-    public int? TimeStopWeeks { get; set; }
+    public int? TimeStopWeeks { get; set; } = 6;
 
     /// <summary>Relative-strength exit against the KSE-100 for TRADE positions. Default on (owner).</summary>
     public bool RelativeStrengthExit { get; set; } = true;
@@ -945,10 +944,10 @@ public sealed class PreEventOptions
 
     /// <summary>
     /// For a TRADE position: the tightened stop proposed ahead of the event, in ATR14 below the last close (never below
-    /// the current stop). The owner asked for "tighten stop" without a level, so it is EMPTY: the alert then asks for the
-    /// stop to be tightened and proposes no number.
+    /// the current stop). Default 1 (owner, 2026-11-28). Empty = the alert asks for the stop to be tightened and proposes
+    /// no number.
     /// </summary>
-    public decimal? TradeTightenStopAtrMultiple { get; set; }
+    public decimal? TradeTightenStopAtrMultiple { get; set; } = 1m;
 
     /// <summary>The macro calendar (SBP MPS, budget, IMF review), relative to the workspace. Missing = no macro events.</summary>
     public string MacroEventsPath { get; set; } = "trading/macro-events.yaml";

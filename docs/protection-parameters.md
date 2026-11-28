@@ -41,7 +41,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 | `TradeMode.InitialStopAtrMultiple` | `2` | × ATR14 below entry | — | TRADE: the stop proposed when a position has none. |
 | `TradeMode.BreakEvenAtR` | `1.5` | R | — | TRADE: the stop is proposed at the entry once the highest close reaches this. |
 | `TradeMode.TrailAtrMultiple` | `2.5` | × ATR14 below the highest close | — | TRADE: the trail, on settled closes, proposed up-only. |
-| `TradeMode.TimeStopWeeks` | `(empty)` | weeks | — | TRADE: no close at +1R within this many weeks is flagged. Empty = waits for a value; a plan's own still applies. |
+| `TradeMode.TimeStopWeeks` | `6` | weeks | — | TRADE: no close at +1R within this many weeks is flagged; a plan's own wins. Empty = off. |
 | `TradeMode.RelativeStrengthExit` | `true` | true / false | — | TRADE: the relative-strength exit against the KSE-100. |
 | `TradeMode.VolumeClimax` | `true` | true / false | — | TRADE: the volume-climax exit. |
 | `TradeMode.VolumeClimaxDropPct` | `3` | % from the previous close | — | Volume climax: the fall that can fire it. |
@@ -56,7 +56,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 |---|---|---|---|---|
 | `PreEvent.TradingDaysBefore` | `2` | trading days | — | How far ahead of an event to propose or alert. 0 = off. |
 | `PreEvent.TradeTrimPct` | `25` | % of the position | — | TRADE: the share proposed for sale ahead of the event. |
-| `PreEvent.TradeTightenStopAtrMultiple` | `(empty)` | × ATR14 below the last close | — | TRADE: the tightened stop proposed ahead of the event. Empty = the alert asks for it without a number. |
+| `PreEvent.TradeTightenStopAtrMultiple` | `1` | × ATR14 below the last close | — | TRADE: the tightened stop proposed ahead of the event, up-only. Empty = the alert asks for it without a number. |
 | `PreEvent.MacroEventsPath` | `trading/macro-events.yaml` | path | — | The macro calendar (SBP MPS, budget, IMF review), relative to the workspace. |
 | `PreEvent.IncludeResults` | `true` | true / false | — | Include held companies' results dates. |
 
