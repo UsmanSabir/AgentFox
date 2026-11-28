@@ -79,6 +79,9 @@ public sealed partial class TradingCoreEndpoints
 /// <paramref name="Active"/> when given; an unrecognised value is refused rather than guessed.</param>
 public sealed record KillSwitchRequest(bool Active, string? Reason = null, string? Mode = null);
 
+/// <summary>Protect a held stock from the dashboard (P0). Quantity defaults to every share no active stop covers.</summary>
+public sealed record ProtectHoldingRequest(string? Symbol, decimal? Trigger, decimal? Limit = null, int? Quantity = null, string? Reason = null);
+
 /// <summary>New levels for a protective stop; <paramref name="ConfirmLower"/> must be true to move it down.</summary>
 public sealed record MoveStopRequest(decimal? Trigger, decimal? Limit, bool? ConfirmLower = null, string? Reason = null,
     int? DesiredQuantity = null);

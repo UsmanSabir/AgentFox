@@ -1,0 +1,147 @@
+using System.Collections.Concurrent;
+using AgentFox.Plugins.Interfaces;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using TradingAgent.Broker;
+using TradingAgent.Config;
+using TradingAgent.Market;
+using TradingAgent.Persistence;
+using TradingAgent.Reconciliation;
+
+namespace TradingAgent.Watchlist;
+
+/// <summary>A stop proposed for a holding nothing (or not enough) protects. Never placed until a person confirms it.</summary>
+public sealed record ProposedStop(string Symbol, string Mode, decimal Trigger, decimal Limit, int Quantity, string Reason, DateTime ProposedUtc);
+
+/// <summary>The whole answer behind the dashboard's coverage chips and banner.</summary>
+public sealed record CoverageReport(
+    bool Supported,
+    bool Healthy,
+    DateTime? ReadUtc,
+    bool NativeStops,
+    IReadOnlyList<HoldingCoverage> Holdings,
+    IReadOnlyDictionary<string, ProposedStop> Proposals,
+    string? Reason = null);
+
+/// <summary>
+/// The P0 coverage watch (owner, 2026-11-28): every two minutes, the protection status of every holding. A holding that
+/// becomes Unprotected or only partly covered — typically a buy that just filled — gets ONE alert (per symbol, status
+/// and quantity, per day) with a PROPOSED stop: TRADE, 2 × ATR below the entry; INVESTMENT, 15% below the highest
+/// weekly close. Nothing is placed: the owner protects it from the holding row, which calls
+/// <c>POST /api/trading/protective-stops</c>.
+/// </summary>
+public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<ProtectionCoverageWatch> logger) : BackgroundService
+{
+    internal const string Rule = "coverage";
+    private readonly ConcurrentDictionary<string, ProposedStop> _proposals = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _alerted = [];
+
+    public IReadOnlyDictionary<string, ProposedStop> Proposals => _proposals;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try { await Task.Delay(TimeSpan.FromSeconds(90), stoppingToken); }
+        catch (OperationCanceledException) { return; }
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try { await RunOnceAsync(stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+            catch (Exception ex) { logger.LogWarning(ex, "[Coverage] Pass failed; trying again shortly."); }
+            try { await Task.Delay(TimeSpan.FromMinutes(2), stoppingToken); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    /// <summary>Every holding's coverage now, from the last account read and the stop and armed-order books.</summary>
+    public static async Task<CoverageReport> ReadAsync(IServiceProvider services, CancellationToken ct)
+    {
+        var native = services.GetService<IBrokerAdapter>() is not IBrokerNativeStopSupport s || s.NativeStopsSupported;
+        var proposals = services.GetService<ProtectionCoverageWatch>()?.Proposals
+                        ?? new Dictionary<string, ProposedStop>(StringComparer.OrdinalIgnoreCase);
+        var snapshot = services.GetRequiredService<TradingReconciliationState>().Current;
+        if (!snapshot.Supported)
+            return new CoverageReport(false, false, null, native, [], proposals, "This broker connection does not report holdings.");
+
+        var today = DateOnly.FromDateTime(services.GetRequiredService<IMarketCalendar>().GetStatus().PktNow);
+        using var scope = services.CreateScope();
+        var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
+        var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct)).Where(x => x.State == "active").ToList();
+        var armed = (await repository.GetArmedOrdersAsync(armedOnly: true, ct))
+            .Where(o => o.Action.Equals("SELL", StringComparison.OrdinalIgnoreCase)).ToList();
+
+        var holdings = snapshot.Positions.Where(p => p.Quantity > 0)
+            .Select(p => ProtectionCoverage.Classify(p.Symbol.ToUpperInvariant(), (int)Math.Floor(p.Quantity),
+                stops.Where(x => x.Symbol.Equals(p.Symbol, StringComparison.OrdinalIgnoreCase)).ToList(),
+                armed.Where(o => o.Symbol.Equals(p.Symbol, StringComparison.OrdinalIgnoreCase)).ToList(), native, today))
+            .OrderBy(h => h.Symbol, StringComparer.Ordinal)
+            .ToList();
+        return new CoverageReport(true, snapshot.Healthy, snapshot.CheckedUtc, native, holdings, proposals,
+            snapshot.Healthy ? null : snapshot.Reason);
+    }
+
+    /// <summary>One pass. Internal for tests: returns the symbols newly alerted.</summary>
+    internal async Task<IReadOnlyList<string>> RunOnceAsync(CancellationToken ct)
+    {
+        var report = await ReadAsync(services, ct);
+        if (!report.Supported || !report.Healthy) return [];
+        var options = services.GetRequiredService<IOptions<TradingAgentOptions>>().Value;
+        var today = DateOnly.FromDateTime(services.GetRequiredService<IMarketCalendar>().GetStatus().PktNow);
+
+        foreach (var gone in _proposals.Keys.Where(k => !report.Holdings.Any(h => h.Symbol == k && ProtectionCoverage.NeedsStop(h))).ToList())
+            _proposals.TryRemove(gone, out _);
+
+        using var scope = services.CreateScope();
+        var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
+        var alerted = new List<string>();
+        foreach (var h in report.Holdings.Where(ProtectionCoverage.NeedsStop))
+        {
+            var key = $"{today:yyyyMMdd}:{h.Symbol}:{h.Status}:{h.Held}:{h.CoveredQuantity}";
+            if (_alerted.Contains(key)) continue;
+
+            var plan = repository is IPositionPlanStore store ? await store.GetPositionPlanAsync(h.Symbol, ct) : null;
+            plan ??= new PositionPlan { Symbol = h.Symbol };
+            var reading = await PositionModeWorker.ReadSettledAsync(services, h.Symbol, logger, ct);
+            ProposedStop? proposal = null;
+            if (reading.Closes.Count > 0)
+            {
+                var last = reading.Closes[^1].Close;
+                var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
+                var level = PositionModes.InvestmentCatastrophicLevel(weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct);
+                if (PositionModes.AdviseStop(plan, currentTrigger: null, last, reading.Atr, null, level, options) is { } a)
+                    proposal = new ProposedStop(h.Symbol, PositionModes.Effective(plan), a.Level,
+                        PositionPlans.LimitFor(a.Level, plan, options.StopLimitOffsetPct), h.Held - h.CoveredQuantity, a.Reason, DateTime.UtcNow);
+            }
+            if (proposal is not null) _proposals[h.Symbol] = proposal;
+            _alerted.Add(key);
+            alerted.Add(h.Symbol);
+
+            var what = h.CoveredQuantity == 0
+                ? (h.Status == CoverageStatus.TakeProfitOnly ? "only take-profit sells are armed; nothing acts on a fall" : "nothing protects it")
+                : $"only {h.CoveredQuantity:N0} of {h.Held:N0} shares are covered";
+            if (repository is IRuleShadowLog log)
+            {
+                try
+                {
+                    await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, Rule, h.Symbol, null, h.Status,
+                        proposal is null ? "no level worked out" : $"stop {proposal.Trigger:0.##} on {proposal.Quantity}", what), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "[Coverage] Decision-log row not written."); }
+            }
+            logger.LogWarning("[Coverage] {Symbol}: {What}.", h.Symbol, what);
+            if (services.GetService<IUserNotifier>() is { } notifier)
+            {
+                try
+                {
+                    await notifier.NotifyAsync($"⚠️ **{(h.CoveredQuantity == 0 ? "Unprotected" : "Partly protected")} — {h.Symbol}**\n• {h.Held:N0} shares held: {what}.\n"
+                        + (proposal is null ? "• No stop level could be worked out (no settled prices): set one by hand.\n"
+                            : $"• Proposed ({proposal.Mode}): a stop at {proposal.Trigger:0.##} for {proposal.Quantity:N0} shares — {proposal.Reason}.\n")
+                        + "_Nothing was placed. Protect it from the holding row, or set your own stop._", TradingTopics.ExitRule);
+                }
+                catch (Exception ex) { logger.LogWarning(ex, "[Coverage] Could not deliver the alert."); }
+            }
+        }
+        return alerted;
+    }
+}

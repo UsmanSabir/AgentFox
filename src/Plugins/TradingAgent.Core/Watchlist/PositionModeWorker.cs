@@ -78,24 +78,11 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
             : new Dictionary<string, PositionPlan>(StringComparer.OrdinalIgnoreCase);
         var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct)).Where(s => s.State == "active").ToList();
 
-        var psx = services.GetRequiredService<PsxDataClient>();
-        var analysis = services.GetService<CandleAnalysisService>();
         var readings = new Dictionary<string, Reading>(StringComparer.OrdinalIgnoreCase);
         async Task<Reading> ReadAsync(string symbol)
         {
             if (readings.TryGetValue(symbol, out var known)) return known;
-            var closes = await psx.GetEodClosesAsync(symbol, 260, ct);
-            decimal? atr = null;
-            if (analysis is not null)
-            {
-                try
-                {
-                    var read = await analysis.AnalyzeAsync(symbol, PsxCandle.DailyIntervalMinutes, includeLive: false, ct: ct);
-                    atr = read.Snapshot.Atr14 is > 0m ? read.Snapshot.Atr14 : null;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogDebug(ex, "[PositionModes] No ATR for {Symbol}.", symbol); }
-            }
-            return readings[symbol] = new Reading(closes, atr);
+            return readings[symbol] = await ReadSettledAsync(services, symbol, logger, ct);
         }
 
         var advice = new List<StopAdvice>();
@@ -109,6 +96,9 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                 if (reading.Closes.Count == 0) continue;
                 var trigger = stops.Where(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase))
                     .Select(s => (decimal?)s.StopTrigger).Max();
+                // A holding with no stop is the coverage watch's (ProtectionCoverageWatch): it proposes the first stop,
+                // in the session, the moment a fill leaves shares uncovered. Advising it here too would say it twice.
+                if (trigger is null) continue;
                 var last = reading.Closes[^1].Close;
                 var highest = plan.OpenedOn is { } opened
                     ? reading.Closes.Where(c => c.Date >= opened).Select(c => (decimal?)c.Close).Max()
@@ -134,7 +124,24 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
         return (advice, preEvent);
     }
 
-    private sealed record Reading(IReadOnlyList<PsxEodClose> Closes, decimal? Atr);
+    internal sealed record Reading(IReadOnlyList<PsxEodClose> Closes, decimal? Atr);
+
+    /// <summary>A stock's settled closes (up to 260 sessions) and settled ATR14; unknown parts are empty or null, never zero.</summary>
+    internal static async Task<Reading> ReadSettledAsync(IServiceProvider services, string symbol, ILogger logger, CancellationToken ct)
+    {
+        var closes = services.GetService<PsxDataClient>() is { } psx ? await psx.GetEodClosesAsync(symbol, 260, ct) : [];
+        decimal? atr = null;
+        if (services.GetService<CandleAnalysisService>() is { } analysis)
+        {
+            try
+            {
+                var read = await analysis.AnalyzeAsync(symbol, PsxCandle.DailyIntervalMinutes, includeLive: false, ct: ct);
+                atr = read.Snapshot.Atr14 is > 0m ? read.Snapshot.Atr14 : null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogDebug(ex, "[PositionModes] No ATR for {Symbol}.", symbol); }
+        }
+        return new Reading(closes, atr);
+    }
 
     private async Task<IReadOnlyList<string>> PreEventAsync(ITradingRepository repository, IMarketCalendar calendar,
         TradingAgentOptions options, Dictionary<string, int> held, Dictionary<string, PositionPlan> saved,
