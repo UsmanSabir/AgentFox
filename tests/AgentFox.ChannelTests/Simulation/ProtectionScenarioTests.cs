@@ -509,6 +509,33 @@ public sealed class ProtectionScenarioTests
         Assert.AreEqual(1_000, h.Broker.RestingSells(Symbol).Single().Remaining);
     }
 
+    /// <summary>
+    /// A stop stood down for a sell that never went through is re-placed over the same shares, the same day. That
+    /// re-placement is a NEW order: the one placed this morning was cancelled to free the shares. The release clears
+    /// the stop's placement record, so the key must not fall back to this morning's — a replay of it would report the
+    /// cancelled order as placed and leave the position bare for the rest of the session.
+    /// </summary>
+    [TestMethod]
+    public async Task AStopStoodDownForASellThatNeverHappenedIsPlacedAgainTheSameDay()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        var stop = await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+        var morning = h.Broker.RestingSells(Symbol).Single().OrderNo;
+
+        var released = await h.Worker.ReleaseForSellAsync(Symbol, 100);
+        Assert.IsTrue(released.Released, released.Reason);
+        Assert.AreEqual(0, h.Broker.RestingSells(Symbol).Count, "the shares were freed");
+
+        await h.RunPassAsync();   // the sell was never placed: the next pass puts the stop back
+
+        var resting = h.Broker.RestingSells(Symbol);
+        Assert.AreEqual(1, resting.Count, "the position is protected again");
+        Assert.AreNotEqual(morning, resting.Single().OrderNo, "by a new order, not a replay of the cancelled one");
+        Assert.AreEqual(2, h.Broker.PlacementCalls);
+        Assert.AreEqual(resting.Single().OrderNo, (await h.ReloadAsync(stop.StopId)).LastOrderNo);
+    }
+
     private static TradingAgent.Models.TradingSignal Buy(DateTime? built = null) => new()
     {
         IsSignal = true,

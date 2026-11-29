@@ -216,7 +216,10 @@
    * A second entry on a name is an ordinary thing to want; the point is that a person saw this.
    */
   let duplicateEntry: { message: string; entries: LiveEntryConflict[] } | null = $state<{ message: string; entries: LiveEntryConflict[] } | null>(null);
-  let clientRequestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  // One id per ORDER, not per ticket: the server deduplicates on it, so a retry of an unknown outcome is caught,
+  // and a new id after every definite answer makes the next click a new order rather than a replay of this one.
+  const freshRequestId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  let clientRequestId = freshRequestId();
 
   const money = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
   const when = (value: string) => new Date(value).toLocaleString();
@@ -414,7 +417,7 @@
     attachStop = false;
     stopTrigger = null;
     stopLimit = null;
-    clientRequestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    clientRequestId = freshRequestId();
     triggerReferencePrice = latestPrice;
     applySuggestedPrices(true, latestPrice);
     // Account context is part of composing an order, not homework for the operator. In particular a
@@ -686,6 +689,10 @@
               detail: placed.reason,
               executionId: placed.executionId || undefined
             };
+        // The broker answered (or the order was saved to keep working): this request is finished. Placing the same
+        // terms again from this ticket is a second order, and with the old id the server would replay this one's
+        // result instead. An UNKNOWN outcome keeps the id, so a retry cannot place it twice.
+        if (!placed.reason.toLowerCase().includes('unknown')) clientRequestId = freshRequestId();
       } else {
         const armed = await trading.armed.arm(waitingRequest);
         result = {
