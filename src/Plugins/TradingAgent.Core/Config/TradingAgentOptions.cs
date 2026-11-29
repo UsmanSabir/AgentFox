@@ -194,6 +194,9 @@ public class TradingAgentOptions
     /// <summary>What an INVESTMENT position's rules use (plan step 11; owner values 2026-11-28). Proposals and alerts only.</summary>
     public InvestmentModeOptions InvestmentMode { get; set; } = new();
 
+    /// <summary>The stop proposed for a holding with no stop when its mode's own rule gives no level below the price.</summary>
+    public StopFallbackOptions StopFallback { get; set; } = new();
+
     /// <summary>Proposals and alerts ahead of macro events and results (plan step 11).</summary>
     public PreEventOptions PreEvent { get; set; } = new();
 
@@ -953,6 +956,25 @@ public sealed class InvestmentModeOptions
 
     /// <summary>A completed weekly close below this many weeks' average proposes an exit. Default 40.</summary>
     public int WeeklyAverageWeeks { get; set; } = 40;
+}
+
+/// <summary>
+/// The fallback stop (owner, 2026-11-29). A holding with no stop whose mode's rule lands at or above the price — an
+/// INVESTMENT holding already more than 15% below its one-year weekly high, a TRADE one already below entry − 2 × ATR —
+/// still gets a proposed level: <see cref="BuyRateAtrMultiple"/> × ATR below the broker's average buy rate when that is at
+/// least <see cref="MinAtrBelowClose"/> × ATR under the last close, else <see cref="BelowClosePct"/>% below the close.
+/// </summary>
+public sealed class StopFallbackOptions
+{
+    /// <summary>ATR multiples below the average buy rate. Default 2.</summary>
+    public decimal BuyRateAtrMultiple { get; set; } = 2m;
+
+    /// <summary>The buy-rate level is used only this many ATRs or more under the last close; closer, an ordinary day's
+    /// move would trigger it. Default 1.</summary>
+    public decimal MinAtrBelowClose { get; set; } = 1m;
+
+    /// <summary>The last resort, percent below the last settled close. Default 15.</summary>
+    public decimal BelowClosePct { get; set; } = 15m;
 }
 
 /// <summary>Ahead of an SBP monetary policy statement, the budget, an IMF review or a held company's results.</summary>

@@ -126,11 +126,46 @@ public static class PositionModes
     /// The stop a position's mode would like, UP-ONLY: null unless it is above the current stop (or there is none) and
     /// still below the last close. TRADE: with no stop, entry − 2 × ATR; with one, the higher of break-even (once the
     /// highest close reached +1.5R) and highest close − 2.5 × ATR. INVESTMENT: the catastrophic level.
+    ///
+    /// <para>With NO stop, when the mode's rule gives nothing below the price, the fallback (<see cref="FallbackStop"/>,
+    /// owner 2026-11-29) still proposes a level, so every unprotected holding gets one.</para>
     /// </summary>
+    /// <param name="buyRate">The broker's average buy rate for the holding, for the fallback; null when unknown.</param>
     public static StopAdvice? AdviseStop(PositionPlan plan, decimal? currentTrigger, decimal lastClose, decimal? atr14,
-        decimal? highestClose, decimal? investmentLevel, TradingAgentOptions options)
+        decimal? highestClose, decimal? investmentLevel, TradingAgentOptions options, decimal? buyRate = null)
     {
         if (lastClose <= 0) return null;
+        var advice = ModeStop(plan, currentTrigger, lastClose, atr14, highestClose, investmentLevel, options);
+        return advice ?? (currentTrigger is null ? FallbackStop(plan.Symbol, lastClose, atr14, buyRate, options.StopFallback) : null);
+    }
+
+    /// <summary>
+    /// The fallback proposal for a stopless holding (owner, 2026-11-29): <c>k</c> × ATR below the average buy rate when
+    /// that is at least <c>m</c> × ATR under the last close — closer, an ordinary day's move would trigger it — else
+    /// <c>p</c>% below the last close, which is always under it. Null only without a close.
+    /// </summary>
+    public static StopAdvice? FallbackStop(string symbol, decimal lastClose, decimal? atr14, decimal? buyRate, StopFallbackOptions o)
+    {
+        if (lastClose <= 0) return null;
+        if (atr14 is { } atr && atr > 0 && buyRate is { } buy && buy > 0)
+        {
+            var level = Math.Round(buy - o.BuyRateAtrMultiple * atr, 2, MidpointRounding.AwayFromZero);
+            if (level > 0 && lastClose - level >= o.MinAtrBelowClose * atr)
+                return new StopAdvice("fallback-buy-rate", symbol, level,
+                    $"{o.BuyRateAtrMultiple:0.#} × ATR ({atr:0.##}) below your average buy rate {buy:0.##}");
+        }
+        if (o.BelowClosePct is <= 0 or >= 100) return null;
+        var pct = Math.Round(lastClose * (1m - o.BelowClosePct / 100m), 2, MidpointRounding.AwayFromZero);
+        return pct > 0 && pct < lastClose
+            ? new StopAdvice("fallback-close", symbol, pct,
+                $"{o.BelowClosePct:0.#}% below the last close {lastClose:0.##}"
+                + (buyRate is > 0 && atr14 is > 0 ? $" ({o.BuyRateAtrMultiple:0.#} × ATR below your buy rate {buyRate:0.##} would sit too close to, or above, the price)" : ""))
+            : null;
+    }
+
+    private static StopAdvice? ModeStop(PositionPlan plan, decimal? currentTrigger, decimal lastClose, decimal? atr14,
+        decimal? highestClose, decimal? investmentLevel, TradingAgentOptions options)
+    {
         var symbol = plan.Symbol;
         StopAdvice? best = null;
         void Consider(string kind, decimal level, string reason)

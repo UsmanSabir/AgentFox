@@ -56,6 +56,9 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 | `TradeMode.VolumeClimaxAdvMultiple` | `2` | × 20-session average volume | — | Volume climax: the volume that can fire it. |
 | `TradeMode.VolumeClimaxExitPct` | `50` | % of the position | — | Volume climax: the share proposed for sale. |
 | `InvestmentMode.CatastrophicBelowHighestWeeklyClosePct` | `15` | % below the highest weekly close | — | INVESTMENT: the catastrophic stop, proposed up-only. |
+| `StopFallback.BuyRateAtrMultiple` | `2` | × ATR14 | — | Fallback proposal for a stopless holding whose mode gives no level under the price: this far below the average buy rate. |
+| `StopFallback.MinAtrBelowClose` | `1` | × ATR14 | — | The buy-rate fallback is used only at least this far under the last close; else the percent fallback. |
+| `StopFallback.BelowClosePct` | `15` | % below the last close | — | The last-resort fallback proposal. |
 | `InvestmentMode.WeeklyAverageWeeks` | `40` | weeks | — | INVESTMENT: a weekly close below this average proposes an exit (first close below only). |
 
 ## Pre-event
