@@ -71,6 +71,12 @@ public static class ProtectionParameters
         new("Position modes", "TradeMode.VolumeClimaxExitPct", "% of the position", "Volume climax: the share proposed for sale."),
         new("Position modes", "InvestmentMode.CatastrophicBelowHighestWeeklyClosePct", "% below the highest weekly close",
             "INVESTMENT: the catastrophic stop, proposed up-only."),
+        new("Position modes", "StopFallback.BuyRateAtrMultiple", "× ATR14",
+            "Fallback proposal for a stopless holding whose mode gives no level under the price: this far below the average buy rate."),
+        new("Position modes", "StopFallback.MinAtrBelowClose", "× ATR14",
+            "The buy-rate fallback is used only at least this far under the last close; else the percent fallback."),
+        new("Position modes", "StopFallback.BelowClosePct", "% below the last close",
+            "The last-resort fallback proposal."),
         new("Position modes", "InvestmentMode.WeeklyAverageWeeks", "weeks",
             "INVESTMENT: a weekly close below this average proposes an exit (first close below only)."),
 

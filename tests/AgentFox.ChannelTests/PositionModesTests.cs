@@ -164,6 +164,49 @@ public sealed class PositionModesTests
         Assert.IsNull(PositionModes.AdviseStop(plan, 180m, 200m, 2m, 230m, 170m, Options), "no ATR trail, and never lower");
     }
 
+    // ── The fallback stop (owner, 2026-11-29): a stopless holding whose mode gives no level under the price ──────
+
+    [TestMethod]
+    [DataRow(100.0, 98.0, 4.0, "fallback-buy-rate", 90.0, DisplayName = "buy rate level 2.5 ATR under the close")]
+    [DataRow(50.0, 51.0, 2.0, "fallback-buy-rate", 47.0, DisplayName = "buy rate level exactly 1.5 ATR under")]
+    [DataRow(100.0, 104.0, 3.0, "fallback-close", 85.0, DisplayName = "buy rate level under 1 ATR away: too close")]
+    [DataRow(100.0, 115.0, 3.0, "fallback-close", 85.0, DisplayName = "buy rate level above the price")]
+    public void AStoplessHoldingWhoseModeGivesNoLevelStillGetsOne(double close, double buy, double atr, string kind, double level)
+    {
+        var a = PositionModes.FallbackStop("AAA", (decimal)close, (decimal)atr, (decimal)buy, Options.StopFallback);
+        Assert.AreEqual((kind, (decimal)level), (a!.Kind, a.Level));
+        Assert.IsTrue(a.Level < (decimal)close);
+    }
+
+    [TestMethod]
+    public void WithoutABuyRateOrAtrTheFallbackIsBelowTheClose()
+    {
+        var noAtr = PositionModes.FallbackStop("AAA", 200m, null, 204m, Options.StopFallback);
+        Assert.AreEqual(("fallback-close", 170m), (noAtr!.Kind, noAtr.Level));
+        Assert.AreEqual(170m, PositionModes.FallbackStop("AAA", 200m, 4m, null, Options.StopFallback)!.Level);
+        Assert.IsNull(PositionModes.FallbackStop("AAA", 0m, 4m, 204m, Options.StopFallback), "no close, nothing");
+    }
+
+    [TestMethod]
+    public void TheFallbackOnlyStandsInWhenTheModeGivesNothing_AndNeverForAStopThatExists()
+    {
+        var plan = new PositionPlan { Symbol = "AAA" };
+        // 15% below a one-year weekly high of 250 is 212.50, above the 200 close: the INVESTMENT rule gives nothing.
+        // The buy-rate level 206 - 2 x 4 = 198 is half an ATR under the close: too close, so 15% below the close.
+        var a = PositionModes.AdviseStop(plan, currentTrigger: null, 200m, 4m, null, investmentLevel: 212.50m, Options, buyRate: 206m);
+        Assert.AreEqual(("fallback-close", 170m), (a!.Kind, a.Level));
+
+        // Exactly 1 ATR under is far enough: 204 - 2 x 4 = 196.
+        var edge = PositionModes.AdviseStop(plan, currentTrigger: null, 200m, 4m, null, investmentLevel: 212.50m, Options, buyRate: 204m);
+        Assert.AreEqual(("fallback-buy-rate", 196m), (edge!.Kind, edge.Level));
+
+        // The INVESTMENT rule works (180 under the 200 close), so it wins over any fallback.
+        Assert.AreEqual("catastrophic", PositionModes.AdviseStop(plan, null, 200m, 4m, null, 180m, Options, 204m)!.Kind);
+
+        // With a stop already standing, advice only ever raises it: no fallback.
+        Assert.IsNull(PositionModes.AdviseStop(plan, currentTrigger: 150m, 200m, 4m, null, 212.50m, Options, 204m));
+    }
+
     // ── pre-event ────────────────────────────────────────────────────────────
 
     [TestMethod]

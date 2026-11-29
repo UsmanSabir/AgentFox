@@ -103,6 +103,29 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         return h with { Stops = stops, Warnings = warnings };
     }
 
+    /// <summary>
+    /// The broker's average buy rate per held symbol, for the fallback stop (owner, 2026-11-29). Empty when the account
+    /// cannot be read: the fallback then uses the percent below the close.
+    /// </summary>
+    internal static async Task<IReadOnlyDictionary<string, decimal>> BuyRatesAsync(IServiceProvider services, ILogger logger,
+        CancellationToken ct)
+    {
+        var rates = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        if (services.GetService<IBrokerAccountReader>() is not { } reader) return rates;
+        try
+        {
+            var account = await reader.ReadAccountAsync(ct);
+            if (account.HoldingsAvailable)
+                foreach (var h in account.Holdings)
+                    if (h.Symbol is { Length: > 0 } s && h.AverageCost is > 0) rates[s.Trim()] = h.AverageCost.Value;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogDebug(ex, "[Coverage] Average buy rates could not be read; the fallback uses the close.");
+        }
+        return rates;
+    }
+
     /// <summary>One pass. Internal for tests: returns the symbols newly alerted.</summary>
     internal async Task<IReadOnlyList<string>> RunOnceAsync(CancellationToken ct)
     {
@@ -120,6 +143,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         using var scope = services.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
         var alerted = new List<string>();
+        IReadOnlyDictionary<string, decimal>? buyRates = null;   // read once, and only when a proposal is needed
         foreach (var h in report.Holdings.Where(ProtectionCoverage.NeedsStop))
         {
             var key = $"{today:yyyyMMdd}:{h.Symbol}:{h.Status}:{h.Held}:{h.CoveredQuantity}";
@@ -134,7 +158,9 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
                 var last = reading.Closes[^1].Close;
                 var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
                 var level = PositionModes.InvestmentCatastrophicLevel(weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct);
-                if (PositionModes.AdviseStop(plan, currentTrigger: null, last, reading.Atr, null, level, options) is { } a)
+                buyRates ??= await BuyRatesAsync(services, logger, ct);
+                if (PositionModes.AdviseStop(plan, currentTrigger: null, last, reading.Atr, null, level, options,
+                        buyRates.TryGetValue(h.Symbol, out var buy) ? buy : null) is { } a)
                     proposal = new ProposedStop(h.Symbol, PositionModes.Effective(plan), a.Level,
                         PositionPlans.LimitFor(a.Level, plan, options.StopLimitOffsetPct), h.Held - h.CoveredQuantity, a.Reason, DateTime.UtcNow);
             }
@@ -150,7 +176,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
                 try
                 {
                     await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, Rule, h.Symbol, null, h.Status,
-                        proposal is null ? "no level worked out" : $"stop {proposal.Trigger:0.##} on {proposal.Quantity}", what), ct);
+                        proposal is null ? "no level: no price history was read" : $"stop {proposal.Trigger:0.##} on {proposal.Quantity} ({proposal.Reason})", what), ct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "[Coverage] Decision-log row not written."); }
             }
