@@ -25,7 +25,8 @@ public sealed record CoverageReport(
     IReadOnlyList<HoldingCoverage> Holdings,
     IReadOnlyDictionary<string, ProposedStop> Proposals,
     string? Reason = null,
-    IReadOnlyDictionary<string, decimal>? Prices = null);
+    IReadOnlyDictionary<string, decimal>? Prices = null,
+    IReadOnlyDictionary<string, decimal>? BuyPrices = null);
 
 /// <summary>
 /// The P0 coverage watch (owner, 2026-11-28): every two minutes, the protection status of every holding. A holding that
@@ -41,6 +42,26 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
     private readonly HashSet<string> _alerted = [];
 
     public IReadOnlyDictionary<string, ProposedStop> Proposals => _proposals;
+
+    // The broker's average buy rates, read at most once per BuyRatesLife however often the page polls the report.
+    private static readonly TimeSpan BuyRatesLife = TimeSpan.FromMinutes(10);
+    private readonly SemaphoreSlim _buyRatesGate = new(1, 1);
+    private (IReadOnlyDictionary<string, decimal> Rates, DateTime AtUtc)? _buyRates;
+
+    /// <summary>The average buy rate per held symbol (broker account read), cached for ten minutes.</summary>
+    internal async Task<IReadOnlyDictionary<string, decimal>> CachedBuyRatesAsync(CancellationToken ct)
+    {
+        if (_buyRates is { } fresh && DateTime.UtcNow - fresh.AtUtc < BuyRatesLife) return fresh.Rates;
+        await _buyRatesGate.WaitAsync(ct);
+        try
+        {
+            if (_buyRates is { } again && DateTime.UtcNow - again.AtUtc < BuyRatesLife) return again.Rates;
+            var rates = await BuyRatesAsync(services, logger, ct);
+            _buyRates = (rates, DateTime.UtcNow);
+            return rates;
+        }
+        finally { _buyRatesGate.Release(); }
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -83,7 +104,17 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             .OrderBy(h => h.Symbol, StringComparer.Ordinal)
             .ToList();
         return new CoverageReport(true, snapshot.Healthy, snapshot.CheckedUtc, native, holdings, proposals,
-            snapshot.Healthy ? null : snapshot.Reason, await PricesAsync(services, holdings.Select(h => h.Symbol), ct));
+            snapshot.Healthy ? null : snapshot.Reason, await PricesAsync(services, holdings.Select(h => h.Symbol), ct),
+            await HeldBuyPricesAsync(services, holdings.Select(h => h.Symbol), ct));
+    }
+
+    /// <summary>Each holding's average buy rate, from the watch's ten-minute cache; none without the watch.</summary>
+    private static async Task<IReadOnlyDictionary<string, decimal>> HeldBuyPricesAsync(IServiceProvider services,
+        IEnumerable<string> symbols, CancellationToken ct)
+    {
+        if (services.GetService<ProtectionCoverageWatch>() is not { } watch) return new Dictionary<string, decimal>();
+        var all = await watch.CachedBuyRatesAsync(ct);
+        return symbols.Where(all.ContainsKey).ToDictionary(s => s, s => all[s], StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -186,7 +217,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
                 var last = reading.Closes[^1].Close;
                 var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
                 var level = PositionModes.InvestmentCatastrophicLevel(weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct);
-                buyRates ??= await BuyRatesAsync(services, logger, ct);
+                buyRates ??= await CachedBuyRatesAsync(ct);
                 if (PositionModes.AdviseStop(plan, currentTrigger: null, last, reading.Atr, null, level, options,
                         buyRates.TryGetValue(h.Symbol, out var buy) ? buy : null) is { } a)
                     proposal = new ProposedStop(h.Symbol, PositionModes.Effective(plan), a.Level,
