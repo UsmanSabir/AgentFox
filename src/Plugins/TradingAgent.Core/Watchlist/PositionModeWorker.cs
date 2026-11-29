@@ -42,6 +42,8 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
     private readonly Dictionary<string, decimal> _lastAdvised = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _done = [];
     private DateOnly? _advisedFor;
+    /// <summary>The PKT day whose earlier advice and pre-event alerts were read back from the decision log.</summary>
+    private DateOnly? _restoredFor;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -77,6 +79,7 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
             ? (await store.GetPositionPlansAsync(ct)).ToDictionary(p => p.Symbol, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, PositionPlan>(StringComparer.OrdinalIgnoreCase);
         var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct)).Where(s => s.State == "active").ToList();
+        await RestoreAsync(repository, today, ct);
 
         var readings = new Dictionary<string, Reading>(StringComparer.OrdinalIgnoreCase);
         async Task<Reading> ReadAsync(string symbol)
@@ -113,7 +116,7 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                 advice.Add(a);
                 await RecordAsync(repository, StopRule, symbol, trigger is { } t ? $"Stop at {t:0.##}" : "No stop",
                     trigger is not null ? $"Raise it to {a.Level:0.##}" : $"Place a stop at {a.Level:0.##}",
-                    $"{PositionModes.Effective(plan)}: {a.Reason}.", ct);
+                    $"{PositionModes.Effective(plan)}: {a.Reason}.", ct, AdviceSubject(symbol, a.Level));
                 await NotifyAsync($"🛡️ **Stop advice — {symbol}** ({PositionModes.Effective(plan)})\n"
                     + $"• {(trigger is { } tt ? $"Raise the stop from {tt:0.##} to {a.Level:0.##}" : $"Place a stop at {a.Level:0.##}")}: {a.Reason}.\n"
                     + "_Advice only: nothing was changed. Apply it from the stop, or leave the stop where it is._");
@@ -173,7 +176,7 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
 
                 if (mode == PositionModes.Investment)
                 {
-                    await RecordAsync(repository, PreEventRule, symbol, "hold", "alert", $"INVESTMENT: {what}.", ct);
+                    await RecordAsync(repository, PreEventRule, symbol, "hold", "alert", $"INVESTMENT: {what}.", ct, key);
                     await NotifyAsync($"📅 **{e.Title} ahead — {symbol}**\n• {what}. An INVESTMENT position: nothing is proposed."
                         + (string.IsNullOrWhiteSpace(plan.Thesis) ? "" : $"\n• Your thesis: {plan.Thesis}"));
                     continue;
@@ -201,7 +204,7 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                     var policy = services.GetService<TradingPolicyProvider>()?.Current().Version ?? "";
                     proposal = await repository.CreateProposalAsync(key, json, policy, ct);
                 }
-                await RecordAsync(repository, PreEventRule, symbol, "hold", $"trim {trim} · {tightenText}", $"TRADE: {what}; proposal {proposal}.", ct);
+                await RecordAsync(repository, PreEventRule, symbol, "hold", $"trim {trim} · {tightenText}", $"TRADE: {what}; proposal {proposal}.", ct, key);
                 await NotifyAsync($"📅 **{e.Title} ahead — {symbol}**\n• {what}.\n• Proposed: SELL {trim:N0} ({pre.TradeTrimPct:0.#}%), and {tightenText}.\n"
                     + "_Nothing is sold until you approve the proposal._");
             }
@@ -265,11 +268,42 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
             : options.ExitRulesAction;
     }
 
+    /// <summary>The subject a stop-advice row carries: the symbol and the level advised, so a restart knows it was said.</summary>
+    internal static string AdviceSubject(string symbol, decimal level) =>
+        $"{symbol.ToUpperInvariant()}:{level.ToString(CultureInfo.InvariantCulture)}";
+
+    /// <summary>
+    /// What was already said, read back from the decision log (owner, 2026-11-29: a restart re-sent every alert, because
+    /// this lived in memory): the last stop level advised per stock, and every pre-event key handled. Once per PKT day; a
+    /// failed read is tried again on the next pass.
+    /// </summary>
+    private async Task RestoreAsync(ITradingRepository repository, DateOnly today, CancellationToken ct)
+    {
+        if (_restoredFor == today || repository is not IRuleShadowLog log) return;
+        try
+        {
+            var since = DateTime.UtcNow.AddDays(-30);
+            foreach (var row in (await log.GetRuleShadowDecisionsAsync(since, StopRule, ct)).OrderBy(r => r.RecordedUtc))
+            {
+                var cut = row.SubjectId?.LastIndexOf(':') ?? -1;
+                if (cut > 0 && decimal.TryParse(row.SubjectId![(cut + 1)..], NumberStyles.Number, CultureInfo.InvariantCulture, out var level))
+                    _lastAdvised[row.SubjectId[..cut]] = level;
+            }
+            foreach (var row in await log.GetRuleShadowDecisionsAsync(since, PreEventRule, ct))
+                if (row.SubjectId is { Length: > 0 } key) _done.Add(key);
+            _restoredFor = today;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "[PositionModes] Earlier advice could not be read back; trying again next pass.");
+        }
+    }
+
     private async Task RecordAsync(ITradingRepository repository, string rule, string symbol, string current, string proposed,
-        string detail, CancellationToken ct)
+        string detail, CancellationToken ct, string? subject = null)
     {
         if (repository is not IRuleShadowLog log) return;
-        try { await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, rule, symbol, null, current, proposed, detail), ct); }
+        try { await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, rule, symbol, subject, current, proposed, detail), ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "[PositionModes] Decision-log row not written."); }
     }
 
