@@ -90,6 +90,13 @@ public sealed class ProtectiveStopWorker
 
     private readonly IRuntimePluginOptions<AhkConfig>? _brokerConfig;
     private readonly IMarketPhase? _marketPhase;
+
+    // External cancels (owner, 2026-11-29): stops kept off the book after the owner cancelled their order outside
+    // Stockji, by stop id; restored from the decision log once a day so a restart keeps them. And the recent
+    // departures of every stop, so a burst (a halt) is never mistaken for one person's cancel.
+    private readonly ConcurrentDictionary<string, ExternalCancelHold> _externalHolds = new(StringComparer.Ordinal);
+    private readonly List<(DateTime Utc, string StopId)> _recentDepartures = [];
+    private DateOnly? _holdsRestoredFor;
     private readonly CompositeLiveQuoteSource? _quotes;
     private readonly TradingAgent.AhlAnalytics.AhlAnalyticsClient? _analytics;
 
@@ -612,6 +619,7 @@ public sealed class ProtectiveStopWorker
         // repository keeps no order history or the snapshot is not healthy; each stop then falls back to the
         // ledger total exactly as before.
         var coverage = await ReadCoverageInputsAsync(repository, snapshot, today, ct);
+        await RestoreExternalHoldsAsync(repository, today, ct);
 
         // A predecessor superseded mid-loop (see the hook in PlaceNativeStopAsync) is transitioned in
         // the DATABASE immediately, but the in-memory `stops` snapshot taken at the top of this pass
@@ -1188,6 +1196,16 @@ public sealed class ProtectiveStopWorker
             return;
         }
 
+        // Cancelled outside Stockji by the owner (ExternalCancels), or kept off today at their request: not put back
+        // until the hold ends. An expired wait is released here, so the stop goes in on this very pass.
+        if (ExternalHoldFor(stop.StopId, today) is { } externalHold)
+        {
+            MarkUnprotected(stop, externalHold.Kind == ExternalCancelHold.OffToday
+                ? "kept off today at the owner's request"
+                : $"cancelled outside Stockji; put back after {PsxTime.Now(externalHold.UntilUtc):HH:mm} PKT");
+            return;
+        }
+
         // Only an ACTING live reading may replace the ledger total; in Off and Shadow the total moves exactly as it did.
         var coveredBefore = stop.LastPlacedSessionDate != today ? 0
             : rollout == RuleRollout.On ? liveCovered ?? stop.PlacedQuantity
@@ -1437,6 +1455,123 @@ public sealed class ProtectiveStopWorker
         }
     }
 
+    // ── External cancels (owner, 2026-11-29) ─────────────────────────────────────────────────────
+
+    /// <summary>The hold keeping this stop off the book now, or null. An expired one is dropped.</summary>
+    public ExternalCancelHold? ExternalHoldFor(string stopId, DateOnly today)
+    {
+        if (!_externalHolds.TryGetValue(stopId, out var hold)) return null;
+        if (hold.Holds(DateTime.UtcNow, today)) return hold;
+        _externalHolds.TryRemove(stopId, out _);
+        return null;
+    }
+
+    /// <summary>Every hold in force, for the coverage report.</summary>
+    public IReadOnlyDictionary<string, ExternalCancelHold> ExternalHolds
+    {
+        get
+        {
+            var today = DateOnly.FromDateTime(_calendar.GetStatus().PktNow);
+            return _externalHolds.Values.Where(h => h.Holds(DateTime.UtcNow, today))
+                .ToDictionary(h => h.StopId, StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// Sets, or with <paramref name="kind"/> null releases, a stop's hold, and writes it to the decision log (its
+    /// durable record). A release asks for a pass now, so the stop goes back in at once.
+    /// </summary>
+    public async Task<ExternalCancelHold?> SetExternalHoldAsync(ProtectiveStop stop, string? kind, string why,
+        CancellationToken ct, int? minutes = null)
+    {
+        var now = DateTime.UtcNow;
+        var today = DateOnly.FromDateTime(_calendar.GetStatus().PktNow);
+        ExternalCancelHold? hold = kind switch
+        {
+            ExternalCancelHold.OffToday => new(stop.StopId, stop.Symbol, kind, DateTime.MaxValue, today, now, why),
+            ExternalCancelHold.Wait => new(stop.StopId, stop.Symbol, kind,
+                now.AddMinutes(Math.Clamp(minutes ?? _options.Value.ExternalCancelHoldMinutes, 1, 24 * 60)), today, now, why),
+            _ => null
+        };
+        if (hold is null) _externalHolds.TryRemove(stop.StopId, out _);
+        else _externalHolds[stop.StopId] = hold;
+
+        await RecordExternalAsync(stop, "hold", ExternalCancels.Describe(hold), why, ct);
+        if (hold is null) TriggerSoon();
+        return hold;
+    }
+
+    /// <summary>
+    /// Who took this order off the book (ExternalCancels.Classify): the current sitting's start from the calendar, the
+    /// market phase, and the other stop orders that left within the burst window. A burst also releases the waits it
+    /// overtook, since the first order of a halt is read as a single cancel until the second arrives.
+    /// </summary>
+    private DepartureCall ClassifyDeparture(ProtectiveStop stop, OrderSighting departed)
+    {
+        var now = DateTime.UtcNow;
+        var window = TimeSpan.FromSeconds(Math.Max(1, _options.Value.ExternalCancelBurstSeconds));
+        int others;
+        List<string> overtaken;
+        lock (_recentDepartures)
+        {
+            _recentDepartures.RemoveAll(d => now - d.Utc > window);
+            others = _recentDepartures.Count(d => d.StopId != stop.StopId);
+            overtaken = _recentDepartures.Where(d => d.StopId != stop.StopId).Select(d => d.StopId).ToList();
+            _recentDepartures.Add((now, stop.StopId));
+        }
+
+        var status = _calendar.GetStatus();
+        var sittingStart = ExternalCancels.SittingStartUtc(
+            _calendar.SessionsOn(DateOnly.FromDateTime(status.PktNow)), status.PktNow);
+        var disturbed = _marketPhase?.Current is { Phase: MarketPhase.Halted or MarketPhase.ReopenSettling };
+        var call = ExternalCancels.Classify(departed, sittingStart, disturbed, others);
+
+        if (others > 0)
+            foreach (var id in overtaken)
+                if (_externalHolds.TryGetValue(id, out var held) && held.Kind == ExternalCancelHold.Wait
+                    && now - held.SetUtc <= window && _externalHolds.TryRemove(id, out _))
+                {
+                    _logger.LogWarning("[ProtectiveStops] {StopId}: its hold is released — {Why}", id, call.Why);
+                    TriggerSoon();
+                }
+        return call;
+    }
+
+    /// <summary>Today's holds from the decision log, once a day (and after a restart).</summary>
+    private async Task RestoreExternalHoldsAsync(ITradingRepository repository, DateOnly today, CancellationToken ct)
+    {
+        if (_holdsRestoredFor == today || repository is not IRuleShadowLog log) return;
+        try
+        {
+            var since = TimeZoneInfo.ConvertTimeToUtc(today.ToDateTime(TimeOnly.MinValue), PsxTime.Zone);
+            var restored = ExternalCancels.Restore(await log.GetRuleShadowDecisionsAsync(since, ExternalCancels.Rule, ct),
+                today, DateTime.UtcNow);
+            _externalHolds.Clear();
+            foreach (var (id, hold) in restored) _externalHolds[id] = hold;
+            _holdsRestoredFor = today;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[ProtectiveStops] External-cancel holds could not be restored; none are in force.");
+        }
+    }
+
+    private async Task RecordExternalAsync(ProtectiveStop stop, string current, string decided, string detail,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var scope = _scopes.CreateScope();
+            if (scope.ServiceProvider.GetRequiredService<ITradingRepository>() is IRuleShadowLog log)
+                await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, ExternalCancels.Rule,
+                    stop.Symbol, stop.StopId, current, decided, detail), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[ProtectiveStops] The external-cancel decision could not be logged.");
+        }
+    }
+
     /// <param name="acting">False in Shadow: the reading is computed and its order sightings kept (the two-snapshot
     /// rule needs them), but nobody is alerted and the activity feed is not told a stop is being re-placed — it is
     /// not.</param>
@@ -1475,11 +1610,36 @@ public sealed class ProtectiveStopWorker
 
         foreach (var departed in reading.Departed)
         {
+            var call = ClassifyDeparture(stop, departed);
             if (!acting)
             {
                 _logger.LogWarning(
                     "[ProtectiveStops][Shadow] {StopId} ({Symbol}): its order {OrderNo} left the book — {Why}",
                     stop.StopId, stop.Symbol, departed.Order.OrderNo, departed.Reason);
+                // What the external-cancel rule would have done, for the trial's decision log.
+                await RecordExternalAsync(stop, "re-place now (live coverage in Shadow)",
+                    call.Cause == DepartureCause.Owner ? $"hold {_options.Value.ExternalCancelHoldMinutes} min" : "re-place now",
+                    $"{(call.Cause == DepartureCause.Owner ? "The owner's cancel" : "The venue's")}: {call.Why}. {departed.Reason}", ct);
+                continue;
+            }
+
+            if (call.Cause == DepartureCause.Owner)
+            {
+                var hold = await SetExternalHoldAsync(stop, ExternalCancelHold.Wait, $"{call.Why}. {departed.Reason}", ct);
+                var back = PsxTime.Now(hold!.UntilUtc);
+                _logger.LogWarning(
+                    "[ProtectiveStops] {StopId} ({Symbol}): its order {OrderNo} was cancelled OUTSIDE Stockji — {Why} "
+                    + "Kept off until {Back:HH:mm} PKT so a sale by hand can go through.",
+                    stop.StopId, stop.Symbol, departed.Order.OrderNo, call.Why, back);
+                _activity?.Warn("Stops",
+                    $"{stop.Symbol}: the stop was cancelled outside Stockji — back at {back:HH:mm}",
+                    departed.Reason, symbol: stop.Symbol);
+                await AlertOnceAsync(stop, $"external-cancel:{departed.Order.OrderNo}", today,
+                    $"🛡️ **Stop cancelled outside Stockji — {stop.Symbol}**\n"
+                    + $"• Order {departed.Order.OrderNo} for {departed.Order.Quantity:N0} share(s) at {stop.StopTrigger:0.##} "
+                    + "was cancelled, not by Stockji, a halt or the break\n"
+                    + $"• It comes back at about {back:HH:mm} PKT for what you still hold\n"
+                    + "_Under the holding's Stops: Put it back now, Keep it off today, or Disarm._");
                 continue;
             }
 
@@ -1495,6 +1655,7 @@ public sealed class ProtectiveStopWorker
                 + $"• Order {departed.Order.OrderNo} for {departed.Order.Quantity:N0} share(s) at "
                 + $"{stop.StopTrigger:0.##} is no longer at the broker\n"
                 + $"• {departed.Reason}\n"
+                + $"• Not your cancel: {call.Why}\n"
                 + "_It is being placed again; you will hear if that fails._");
         }
 

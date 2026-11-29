@@ -1,5 +1,6 @@
 using TradingAgent.Market;
 using TradingAgent.Tools;
+using TradingAgent.Watchlist;
 namespace AgentFox.ChannelTests.Simulation;
 
 /// <summary>
@@ -238,12 +239,16 @@ public sealed class ProtectionScenarioTests
 
         Assert.AreEqual(0, h.Broker.RestingSells(Symbol).Count, "Shadow acts on nothing");
         Assert.IsFalse(h.Notifier.Sent.Any(s => s.Topic?.EndsWith("left-book") == true), "and alerts nobody");
-        var log = await h.Repository.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddHours(-1));
+        var log = await h.Repository.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddHours(-1), "protective-stop.live-coverage");
         var row = log.Single();
         Assert.AreEqual("protective-stop.live-coverage", row.Rule);
         Assert.AreEqual("Skip", row.CurrentDecision);
         Assert.AreEqual("Place 100", row.ShadowDecision);
         StringAssert.Contains(row.Detail, "left the book");
+
+        // And what the external-cancel rule would have made of it (2026-11-29): the venue's, re-placed at once.
+        var external = (await h.Repository.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddHours(-1), ExternalCancels.Rule)).Single();
+        Assert.AreEqual("re-place now", external.ShadowDecision);
     }
 
     [TestMethod]
