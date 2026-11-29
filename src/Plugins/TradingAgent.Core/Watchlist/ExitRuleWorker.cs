@@ -44,6 +44,12 @@ public sealed class ExitRuleWorker : BackgroundService
     private readonly ProtectionFeatures? _features;
     private readonly HashSet<string> _done = [];
 
+    /// <summary>The decision-log rule every exit outcome is written under (the Decision log's "Exit rule").</summary>
+    internal const string LogRule = TradingTopics.ExitRule;
+    /// <summary>Outcomes already proposed, armed or alerted, by key; read back from the decision log after a restart.</summary>
+    private readonly HashSet<string> _reported = [];
+    private DateOnly? _restoredFor;
+
     public ExitRuleWorker(IServiceScopeFactory scopes, IMarketCalendar calendar, TradingReconciliationState reconciliation,
         PsxDataClient psx, CompositeLiveQuoteSource quotes, PluginConfigManager configs, TradingPolicyProvider policy,
         IOptions<TradingAgentOptions> options, ILogger<ExitRuleWorker> logger, IUserNotifier? notifier = null,
@@ -102,6 +108,7 @@ public sealed class ExitRuleWorker : BackgroundService
 
         var status = _calendar.GetStatus();
         var today = DateOnly.FromDateTime(status.PktNow);
+        await RestoreAsync(repository, today, ct);
         var fired = new List<(ExitCandidate Candidate, decimal Reference, string Key, decimal Fraction)>();
 
         if (status.IsOpen)
@@ -118,7 +125,7 @@ public sealed class ExitRuleWorker : BackgroundService
                     .Select(s => (decimal?)s.StopTrigger).Max();
                 if (trigger is { } t && ExitRules.Gap(plan, t, q.Current!.Value) is { } gap)
                 {
-                    if (PositionModes.Effective(plan) == PositionModes.Investment) await ThesisAlertAsync(plan, gap);
+                    if (PositionModes.Effective(plan) == PositionModes.Investment) await ThesisAlertAsync(repository, plan, gap, key, ct);
                     else fired.Add((gap, q.Current.Value, key, 1m));
                 }
             }
@@ -137,15 +144,19 @@ public sealed class ExitRuleWorker : BackgroundService
 
                 if (ExitRules.ClosingPrice(plan, settled) is { } closing)
                 {
-                    if (investment) await ThesisAlertAsync(plan, closing);
+                    if (investment) await ThesisAlertAsync(repository, plan, closing, key, ct);
                     else fired.Add((closing, settled.Close, "closing:" + key, 1m));
                 }
                 if (ExitRules.RelativeStrength(plan, closes, index) is { } rs) fired.Add((rs, settled.Close, "rs:" + key, 1m));
                 if (ExitRules.TimeStop(plan, settled.Date, closes) is { } time)
                 {
                     if (time.Exit) fired.Add((time.Candidate, settled.Close, "time:" + key, 1m));
-                    else await NotifyAsync($"⏳ **Time stop — {plan.Symbol}**\n• {time.Candidate.Reason}\n"
-                        + "_Flag only: nothing is proposed. Set the time stop to exit in the position plan to have one proposed._");
+                    else if (!_reported.Contains("time-flag:" + key))
+                    {
+                        await NotifyAsync($"⏳ **Time stop — {plan.Symbol}**\n• {time.Candidate.Reason}\n"
+                            + "_Flag only: nothing is proposed. Set the time stop to exit in the position plan to have one proposed._");
+                        await ReportedAsync(repository, "time-flag:" + key, plan.Symbol, "Hold", "Time stop flagged", time.Candidate.Reason, ct);
+                    }
                 }
 
                 if (investment)
@@ -173,17 +184,51 @@ public sealed class ExitRuleWorker : BackgroundService
     }
 
     /// <summary>INVESTMENT: a rule firing is a reason to re-read the thesis, not a sale (owner: thesis-break alerts only).</summary>
-    private Task ThesisAlertAsync(PositionPlan plan, ExitCandidate exit)
+    private async Task ThesisAlertAsync(ITradingRepository repository, PositionPlan plan, ExitCandidate exit, string key, CancellationToken ct)
     {
+        var reported = $"thesis:{exit.Rule}:{key}";
+        if (_reported.Contains(reported)) return;
         _logger.LogInformation("[ExitRules] Thesis check for {Symbol} ({Rule}): {Why}", plan.Symbol, exit.Rule, exit.Reason);
-        return NotifyAsync($"🧭 **Thesis check — {plan.Symbol}**\n• {exit.Reason}\n"
+        await NotifyAsync($"🧭 **Thesis check — {plan.Symbol}**\n• {exit.Reason}\n"
             + (string.IsNullOrWhiteSpace(plan.Thesis) ? "" : $"• Your thesis: {plan.Thesis}\n")
             + "_An INVESTMENT position: nothing is proposed. Re-read the thesis; sell by hand if it no longer holds._");
+        await ReportedAsync(repository, reported, plan.Symbol, "Hold (investment)", "Re-read the thesis", exit.Reason, ct);
+    }
+
+    /// <summary>
+    /// What was already proposed, armed or alerted, read back from the decision log (owner, 2026-11-29: a restart re-sent
+    /// the alerts, because this lived in memory). Keys carry the settled date, so three weeks back covers every one a pass
+    /// can produce. Once per PKT day; a failed read is tried again on the next pass.
+    /// </summary>
+    private async Task RestoreAsync(ITradingRepository repository, DateOnly today, CancellationToken ct)
+    {
+        if (_restoredFor == today || repository is not IRuleShadowLog log) return;
+        try
+        {
+            foreach (var row in await log.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddDays(-21), LogRule, ct))
+                if (row.SubjectId is { Length: > 0 } key) _reported.Add(key);
+            _restoredFor = today;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[ExitRules] Earlier exits could not be read back; trying again next pass.");
+        }
+    }
+
+    /// <summary>Marks an outcome said, and writes its decision-log row with the key as the subject.</summary>
+    private async Task ReportedAsync(ITradingRepository repository, string key, string symbol, string current, string suggested,
+        string detail, CancellationToken ct)
+    {
+        _reported.Add(key);
+        if (repository is not IRuleShadowLog log) return;
+        try { await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, LogRule, symbol, key, current, suggested, detail), ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogWarning(ex, "[ExitRules] Decision-log row not written."); }
     }
 
     private async Task ApplyAsync(ITradingRepository repository, ExitCandidate exit, int quantity, decimal reference,
         string key, ExitRuleAction action, CancellationToken ct)
     {
+        if (_reported.Contains(key)) return;
         var limit = Math.Round(reference * (1m - _options.Value.StopLimitOffsetPct / 100m), 2, MidpointRounding.AwayFromZero);
         if (action == ExitRuleAction.Propose)
         {
@@ -199,11 +244,12 @@ public sealed class ExitRuleWorker : BackgroundService
             await NotifyAsync($"📤 **Exit proposed — {exit.Symbol}**\n• {exit.Reason}\n"
                 + $"• SELL {quantity:N0} at {limit:0.##}{(exit.AtNextOpen ? " at the next open" : "")}\n"
                 + "_Nothing is sold until you approve the proposal._");
+            await ReportedAsync(repository, key, exit.Symbol, "Hold", $"Proposed: SELL {quantity:N0} at {limit:0.##}", $"{exit.Rule}: {exit.Reason}", ct);
             return;
         }
 
         var armedId = $"exit-{key.Replace(':', '-')}";
-        if ((await repository.GetArmedOrdersAsync(armedOnly: false, ct)).Any(o => o.ArmedId == armedId)) return;
+        if ((await repository.GetArmedOrdersAsync(armedOnly: false, ct)).Any(o => o.ArmedId == armedId)) { _reported.Add(key); return; }
         await repository.SaveArmedOrderAsync(new ArmedOrder
         {
             ArmedId = armedId,
@@ -220,6 +266,7 @@ public sealed class ExitRuleWorker : BackgroundService
         _logger.LogWarning("[ExitRules] Armed SELL {Qty} {Symbol} at {Limit} ({Rule}): {Why}",
             quantity, exit.Symbol, limit, exit.Rule, exit.Reason);
         await NotifyAsync($"📤 **Exit armed — {exit.Symbol}**\n• {exit.Reason}\n• SELL {quantity:N0} at {limit:0.##}");
+        await ReportedAsync(repository, key, exit.Symbol, "Hold", $"Armed: SELL {quantity:N0} at {limit:0.##}", $"{exit.Rule}: {exit.Reason}", ct);
     }
 
     private async Task NotifyAsync(string message)
