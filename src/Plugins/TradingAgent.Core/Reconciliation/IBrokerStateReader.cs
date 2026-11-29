@@ -168,6 +168,31 @@ public sealed class TradingReconciliationState
 
     public void Update(BrokerReconciliationSnapshot snapshot)
     {
-        lock (_gate) _current = snapshot;
+        lock (_gate)
+        {
+            _current = snapshot;
+            if (snapshot.Supported && snapshot.Healthy) _hasBeenHealthy = true;
+        }
     }
+
+    private bool _hasBeenHealthy;
+
+    /// <summary>
+    /// Whether the broker has been read healthily at least once since this process started — the readiness gate
+    /// (plan step 6, "reconcile first, act second"). Until then nothing that originates an order fires: an armed
+    /// order judged before the account was ever read is acting on a position nobody has seen.
+    /// </summary>
+    public bool HasBeenHealthy
+    {
+        get { lock (_gate) return _hasBeenHealthy; }
+    }
+
+    /// <summary>
+    /// Whether the readiness gate applies to an account trading in <paramref name="executionMode"/>: only the modes
+    /// that send orders to the broker (ApprovalRequired, BoundedAuto). Paper and Shadow orders never reach the broker,
+    /// so there is no position to reconcile before acting; gating them made every armed order of a Paper account with
+    /// no broker session (or a lapsed one) wait for a read that never comes (review, 2026-11-29).
+    /// </summary>
+    public static bool ReadinessApplies(string? executionMode) =>
+        executionMode?.Trim().ToUpperInvariant() is "APPROVALREQUIRED" or "BOUNDEDAUTO";
 }

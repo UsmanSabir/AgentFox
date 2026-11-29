@@ -79,6 +79,8 @@ public sealed partial class TradingCoreEndpoints
                 market,
                 reconciliation = brokerState,
                 killSwitch = policy.KillSwitch,
+                tradingStop = policy.TradingStop.ToWire(),
+                entriesBlocked = policy.EntriesBlocked,
                 reconciliationFresh,
                 liveExecutionReady = liveMode
                     && policy.AutoExecute
@@ -109,6 +111,65 @@ public sealed partial class TradingCoreEndpoints
             return Results.Ok(new { sessionEstablished, reconciliation = snapshot });
         }).RequireAuthorization("TradingTrader");
 
+        // How this account trades, and whether its owner has confirmed it (plan step 6, owner 2026-11-28). New hosted
+        // tenants are provisioned in ApprovalRequired; nobody is switched silently — every account shows a notice until
+        // its owner confirms a mode here, and keeping the current one is a valid confirmation.
+        trading.MapGet("/mode", (TradingPolicyProvider policy, PluginConfigManager configs) =>
+        {
+            var current = policy.Current();
+            var runtime = configs.GetConfig("trading-agent");
+            var confirmedAt = runtime.TryGetValue("modeConfirmedAtUtc", out var at) ? at?.ToString() : null;
+            return Results.Ok(new
+            {
+                executionMode = current.ExecutionMode,
+                autoExecute = current.AutoExecute,
+                confirmed = !string.IsNullOrWhiteSpace(confirmedAt),
+                confirmedAtUtc = confirmedAt,
+                recommended = "ApprovalRequired",
+                choices = TradingModeChoices.All
+            });
+        });
+
+        trading.MapPost("/mode", async (
+            TradingModeRequest body,
+            PluginConfigManager configs,
+            IConfiguration configuration,
+            ILogger<TradingCoreEndpoints> logger) =>
+        {
+            var choice = TradingModeChoices.All.FirstOrDefault(c =>
+                string.Equals(c.Mode, body.Mode?.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (choice is null)
+                return Results.BadRequest(new { error = "invalid_mode", message = "Choose ApprovalRequired, BoundedAuto or Paper." });
+
+            // ApprovalRequired with no approval gate configured is refused at STARTUP (TradingSafetyStartupValidator), so
+            // accepting it here would leave an agent that does not come back after its next restart.
+            if (choice.Mode == "ApprovalRequired")
+            {
+                var watched = configuration.GetSection("Hitl:RequireApprovalForTools").Get<string[]>() ?? [];
+                if (!configuration.GetValue<bool>("Hitl:Enabled")
+                    || !new[] { "place_order", "place_orders" }.All(t => watched.Contains(t, StringComparer.OrdinalIgnoreCase)))
+                    return Results.BadRequest(new
+                    {
+                        error = "approvals_not_configured",
+                        message = "Approval for each order needs the approval gate switched on for place_order and "
+                                  + "place_orders. Ask your administrator, or choose another mode."
+                    });
+            }
+
+            var saved = await configs.MergeConfigAsync("trading-agent", new Dictionary<string, object?>
+            {
+                ["executionMode"] = choice.Mode,
+                ["autoExecute"] = true,
+                ["modeConfirmedAtUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+            });
+            if (!saved)
+                return Results.Json(new { error = "not_saved", message = "The choice could not be saved. Try again." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+
+            logger.LogWarning("[TradingAgent] Trading mode confirmed as {Mode} via web API.", choice.Mode);
+            return Results.Ok(new { executionMode = choice.Mode, confirmed = true });
+        }).RequireAuthorization("TradingRiskManager");
+
         // Dedicated, no-restart kill switch: flips the runtime policy overlay (same store the
         // generic /plugin-config/trading-agent editor writes to) so TradingRiskEngine picks it up
         // on the very next order via TradingPolicyProvider — nothing to restart.
@@ -118,13 +179,37 @@ public sealed partial class TradingCoreEndpoints
             ILogger<TradingCoreEndpoints> logger,
             CancellationToken ct) =>
         {
+            TradingStopMode mode;
+            if (body.Mode is { Length: > 0 } requested)
+            {
+                if (TradingStopModes.Parse(requested) is not { } parsed)
+                    return Results.BadRequest(new
+                    {
+                        error = "invalid_mode",
+                        message = "Mode must be Off, EntriesOff or FullStop."
+                    });
+                mode = parsed;
+            }
+            else
+            {
+                // An older caller that knows only the switch keeps exactly the behaviour it always had.
+                mode = body.Active ? TradingStopMode.FullStop : TradingStopMode.Off;
+            }
+
+            // Both keys, always together: tradingStop is authoritative, and killSwitch is kept equal to
+            // "FullStop" so anything that still reads the legacy key reads the same stop.
             await configManager.MergeConfigAsync("trading-agent", new Dictionary<string, object?>
             {
-                ["killSwitch"] = body.Active
+                ["tradingStop"] = mode.ToWire(),
+                ["killSwitch"] = mode == TradingStopMode.FullStop
             });
-            logger.LogWarning("[TradingAgent] Kill switch {State} via web API. Reason: {Reason}",
-                body.Active ? "ACTIVATED" : "cleared", body.Reason ?? "(none given)");
-            return Results.Ok(new { killSwitch = body.Active });
+            logger.LogWarning("[TradingAgent] Trading stop set to {Mode} via web API. Reason: {Reason}",
+                mode.ToWire(), body.Reason ?? "(none given)");
+            return Results.Ok(new
+            {
+                killSwitch = mode == TradingStopMode.FullStop,
+                tradingStop = mode.ToWire()
+            });
         }).RequireAuthorization("ManagementAdministrator");
 
         // The dashboard speaks in outcomes ("book profit", "sell if it drops") rather than leaking
