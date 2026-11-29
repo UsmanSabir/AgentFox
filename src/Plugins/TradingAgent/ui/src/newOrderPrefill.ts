@@ -52,6 +52,24 @@ export interface NewOrderPrefill {
    * edition's server when it is armed. Required there, at most `MAX_CONDITION_SPEC` characters.
    */
   conditionSpec?: string;
+  /**
+   * A BUY's protective stop, landing on the composer's own "Protect this BUY with a stop after it fills" fields, as a
+   * person would tick and fill them. Only on a BUY `limit` or `priceTrigger` (the composer offers no stop on a trailing
+   * buy, and an edition's editor has its own form); dropped whole when its trigger is unusable or not below the order's
+   * price. The person still sees it in the summary and presses the composer's own button.
+   */
+  protectiveStop?: NewOrderProtectiveStop;
+}
+
+export interface NewOrderProtectiveStop {
+  /** The stop's trigger price, below the order's price. */
+  trigger: number;
+  /** Its worst acceptable price, at or below the trigger. Left out, the person enters it. */
+  limit?: number;
+  /** Re-placed every trading session. Left out, the composer's default (on). */
+  recurring?: boolean;
+  /** Sell at market if the stop is missed. Only `true` is carried; the composer's default is off. */
+  sellAtMarketIfMissed?: boolean;
 }
 
 /** The longest condition document a prefill carries; the rule document's own limit (docs/rule-orders.md in the edition). */
@@ -122,6 +140,30 @@ export function cleanNewOrderPrefill(input: NewOrderPrefill | null | undefined):
   // The composer shows an expiry only on a waiting order or a keep-working one.
   const expiry = validExpiryDays(input.expiresInDays);
   if (expiry != null && (kind !== 'limit' || keepWorking)) out.expiresInDays = expiry;
+  const stop = cleanProtectiveStop(input.protectiveStop, out);
+  if (stop) out.protectiveStop = stop;
+  return out;
+}
+
+/**
+ * A protective stop is kept only where the composer can attach one (a BUY limit or price trigger) and only with a usable
+ * trigger below the order's price: the composer refuses a stop at or above the entry, and a prefill that opens straight
+ * onto that refusal helps nobody. With no price to check against, the composer's own check decides. An unusable `limit`
+ * is dropped on its own, leaving the field for the person.
+ */
+function cleanProtectiveStop(input: unknown, order: CleanNewOrderPrefill): NewOrderProtectiveStop | null {
+  if (!input || typeof input !== 'object') return null;
+  if (order.action !== 'BUY' || (order.kind !== 'limit' && order.kind !== 'priceTrigger')) return null;
+  const raw = input as Record<string, unknown>;
+  const trigger = positive(raw.trigger);
+  if (trigger == null) return null;
+  const entry = order.price ?? order.triggerPrice ?? null;
+  if (entry != null && trigger >= entry) return null;
+  const out: NewOrderProtectiveStop = { trigger };
+  const limit = positive(raw.limit);
+  if (limit != null && limit <= trigger) out.limit = limit;
+  if (typeof raw.recurring === 'boolean') out.recurring = raw.recurring;
+  if (raw.sellAtMarketIfMissed === true) out.sellAtMarketIfMissed = true;
   return out;
 }
 
@@ -163,6 +205,8 @@ export interface ComposerPrefillState {
   priceBound: number | null;
   persistentUntilFilled: boolean;
   expiresInDays: number | null;
+  /** Tick "Protect this BUY" and fill it; null leaves the stop off. Only when the chosen intent is a non-trailing BUY. */
+  protectiveStop: NewOrderProtectiveStop | null;
 }
 
 /**
@@ -189,6 +233,9 @@ export function composerStateFor(
     triggerPercent: prefill.kind === 'trailing' ? prefill.triggerPercent ?? null : null,
     priceBound: prefill.kind === 'trailing' ? prefill.priceBound ?? null : null,
     persistentUntilFilled: canKeepWorking(intent) && (prefill.kind === 'trailing' || prefill.keepWorking === true),
-    expiresInDays: prefill.expiresInDays ?? null
+    expiresInDays: prefill.expiresInDays ?? null,
+    // The composer's own rule for where a stop can be attached (`canAttachStop`): a BUY that is not trailing.
+    protectiveStop: prefill.protectiveStop && intent && intent.action === 'BUY' && !intent.trailing
+      ? { ...prefill.protectiveStop } : null
   };
 }
