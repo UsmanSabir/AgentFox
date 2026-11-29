@@ -88,4 +88,21 @@ public sealed class PluginUiPage
 
     /// <summary>Sort hint within the plugin section of the sidebar; lower comes first.</summary>
     public int Order { get; init; } = 100;
+
+    /// <summary>
+    /// Whether the page is listed in the navigation right now, asked on every <c>GET /api/plugin-ui</c> with the
+    /// request's services. For a page behind a setting the plugin can change at run time (a feature switched on for
+    /// one account): the sidebar reads the list on each load, so a change shows after a reload, with no restart.
+    /// Null, the default, is always listed. Like <see cref="RequiredRole"/> it only hides the entry; the assets stay
+    /// served and the plugin's own endpoints do the real authorization. A check that throws hides the page.
+    /// </summary>
+    public Func<IServiceProvider, bool>? IsVisible { get; init; }
+
+    /// <summary>Whether <see cref="IsVisible"/> lists the page for this request: true without a check, false if it throws.</summary>
+    public bool IsListed(IServiceProvider services)
+    {
+        if (IsVisible is null) return true;
+        try { return IsVisible(services); }
+        catch { return false; }
+    }
 }
