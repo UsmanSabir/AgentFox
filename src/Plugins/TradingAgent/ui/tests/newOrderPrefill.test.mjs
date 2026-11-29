@@ -72,7 +72,7 @@ test('mapping: limit -> the immediate limit intent, price and keep-working', () 
   const clean = cleanNewOrderPrefill({ symbol: 'luck', action: 'SELL', kind: 'limit', quantity: 40, price: 612.5, keepWorking: true });
   assert.deepEqual(composerStateFor(clean, registry), {
     side: 'SELL', intent: registry[1], quantity: 40, price: 612.5, triggerPrice: null,
-    triggerPercent: null, priceBound: null, persistentUntilFilled: true, expiresInDays: null
+    triggerPercent: null, priceBound: null, persistentUntilFilled: true, expiresInDays: null, protectiveStop: null
   });
 });
 
@@ -162,4 +162,49 @@ test('only an extension prefill carries a condition document', () => {
   const clean = cleanNewOrderPrefill({ symbol: 'MARI', action: 'BUY', kind: 'limit', price: 700, triggerKind: 'Rule', conditionSpec: '{}' });
   assert.equal(clean.triggerKind, undefined);
   assert.equal(clean.conditionSpec, undefined);
+});
+
+test('protective stop: kept on a BUY limit or price trigger with a trigger below the price', () => {
+  const limit = cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'limit', price: 100,
+    protectiveStop: { trigger: 94, limit: 93.9, recurring: false, sellAtMarketIfMissed: true } });
+  assert.deepEqual(limit.protectiveStop, { trigger: 94, limit: 93.9, recurring: false, sellAtMarketIfMissed: true });
+  const waiting = cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'priceTrigger', triggerDirection: 'below',
+    triggerPrice: 95, protectiveStop: { trigger: 90 } });
+  assert.deepEqual(waiting.protectiveStop, { trigger: 90 });
+  // No price to check against: the composer's own check against its estimate decides.
+  assert.deepEqual(cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'limit', protectiveStop: { trigger: 90 } }).protectiveStop,
+    { trigger: 90 });
+});
+
+test('protective stop: dropped whole on a SELL, a trailing or extension order, or an unusable trigger', () => {
+  const stop = { trigger: 90, limit: 89 };
+  for (const order of [
+    { action: 'SELL', kind: 'limit', price: 100 },
+    { action: 'BUY', kind: 'trailing', triggerPercent: 3 },
+    { action: 'BUY', kind: 'extension', triggerKind: 'Rule', conditionSpec: '{}' , price: 100 }
+  ]) assert.equal(cleanNewOrderPrefill({ symbol: 'X', ...order, protectiveStop: stop }).protectiveStop, undefined);
+  for (const trigger of [0, -1, NaN, Infinity, '90', null, 100, 101])
+    assert.equal(cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'limit', price: 100, protectiveStop: { trigger } }).protectiveStop,
+      undefined, `trigger ${trigger}`);
+  for (const bad of [null, 'stop', 90])
+    assert.equal(cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'limit', price: 100, protectiveStop: bad }).protectiveStop, undefined);
+});
+
+test('protective stop: an unusable limit or flag is dropped on its own, keeping the trigger', () => {
+  for (const limit of [0, -1, 91, '89'])
+    assert.deepEqual(cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'limit', price: 100,
+      protectiveStop: { trigger: 90, limit, recurring: 'yes', sellAtMarketIfMissed: false } }).protectiveStop, { trigger: 90 });
+  // A limit equal to its trigger is allowed, as the composer allows it.
+  assert.equal(cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'limit', price: 100,
+    protectiveStop: { trigger: 90, limit: 90 } }).protectiveStop.limit, 90);
+});
+
+test('protective stop: mapped only onto a BUY intent that is not trailing, and never without an intent', () => {
+  const clean = cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'limit', price: 100, protectiveStop: { trigger: 94, limit: 93 } });
+  assert.deepEqual(composerStateFor(clean, registry).protectiveStop, { trigger: 94, limit: 93 });
+  assert.equal(composerStateFor(clean, registry.filter(i => i.id !== 'limit-buy')).protectiveStop, null);
+  const waiting = cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'priceTrigger', triggerDirection: 'above',
+    triggerPrice: 105, protectiveStop: { trigger: 99 } });
+  assert.deepEqual(composerStateFor(waiting, registry).protectiveStop, { trigger: 99 });
+  assert.equal(composerStateFor(cleanNewOrderPrefill({ symbol: 'X', action: 'BUY', kind: 'limit', price: 100 }), registry).protectiveStop, null);
 });

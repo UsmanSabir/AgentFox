@@ -350,6 +350,14 @@
     // pre-`choose` value here.
     if (state.persistentUntilFilled) persistentUntilFilled = true;
     if (state.expiresInDays != null) expiresInDays = state.expiresInDays;
+    if (state.protectiveStop) {
+      // As a person would: tick the box, then fill the fields. A missing limit stays empty for them to enter.
+      attachStop = true;
+      stopTrigger = state.protectiveStop.trigger;
+      stopLimit = state.protectiveStop.limit ?? null;
+      if (state.protectiveStop.recurring != null) stopRecurring = state.protectiveStop.recurring;
+      if (state.protectiveStop.sellAtMarketIfMissed) stopMarketIfMissed = true;
+    }
   }
 
   async function refreshQuote() {
