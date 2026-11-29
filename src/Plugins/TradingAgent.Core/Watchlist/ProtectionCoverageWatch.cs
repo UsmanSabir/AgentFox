@@ -40,6 +40,8 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
     internal const string Rule = "coverage";
     private readonly ConcurrentDictionary<string, ProposedStop> _proposals = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _alerted = [];
+    /// <summary>The PKT day whose already-reported holdings were read back from the decision log (once a day, and after a restart).</summary>
+    private DateOnly? _restoredFor;
 
     public IReadOnlyDictionary<string, ProposedStop> Proposals => _proposals;
 
@@ -185,6 +187,28 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         return rates;
     }
 
+    /// <summary>
+    /// What was already reported today, read back from the decision log (each row carries its report key as the subject),
+    /// so a restart neither writes the same rows again nor re-sends the alerts. Once per PKT day; a failed read is tried
+    /// again on the next pass rather than treated as "nothing reported".
+    /// </summary>
+    private async Task RestoreAlertedAsync(ITradingRepository repository, DateOnly today, CancellationToken ct)
+    {
+        if (_restoredFor == today || repository is not IRuleShadowLog log) return;
+        try
+        {
+            var since = TimeZoneInfo.ConvertTimeToUtc(today.ToDateTime(TimeOnly.MinValue), PsxTime.Zone);
+            foreach (var row in await log.GetRuleShadowDecisionsAsync(since, Rule, ct))
+                if (row.SubjectId is { Length: > 0 } key && key.StartsWith($"{today:yyyyMMdd}:", StringComparison.Ordinal))
+                    _alerted.Add(key);
+            _restoredFor = today;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "[Coverage] Today's reported holdings could not be read back; trying again next pass.");
+        }
+    }
+
     /// <summary>One pass. Internal for tests: returns the symbols newly alerted.</summary>
     internal async Task<IReadOnlyList<string>> RunOnceAsync(CancellationToken ct)
     {
@@ -201,12 +225,16 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
 
         using var scope = services.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
+        await RestoreAlertedAsync(repository, today, ct);
         var alerted = new List<string>();
         IReadOnlyDictionary<string, decimal>? buyRates = null;   // read once, and only when a proposal is needed
         foreach (var h in report.Holdings.Where(ProtectionCoverage.NeedsStop))
         {
             var key = $"{today:yyyyMMdd}:{h.Symbol}:{h.Status}:{h.Held}:{h.CoveredQuantity}";
-            if (_alerted.Contains(key)) continue;
+            // Reported once a day per state; the proposal is worked out whenever it is missing, so a holding whose stop
+            // was removed again the same day gets its proposal back without a second alert (owner, 2026-11-29).
+            var alertDue = !_alerted.Contains(key);
+            if (!alertDue && _proposals.ContainsKey(h.Symbol)) continue;
 
             var plan = repository is IPositionPlanStore store ? await store.GetPositionPlanAsync(h.Symbol, ct) : null;
             plan ??= new PositionPlan { Symbol = h.Symbol };
@@ -224,6 +252,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
                         PositionPlans.LimitFor(a.Level, plan, options.StopLimitOffsetPct), h.Held - h.CoveredQuantity, a.Reason, DateTime.UtcNow);
             }
             if (proposal is not null) _proposals[h.Symbol] = proposal;
+            if (!alertDue) continue;
             _alerted.Add(key);
             alerted.Add(h.Symbol);
 
@@ -234,7 +263,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             {
                 try
                 {
-                    await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, Rule, h.Symbol, null, h.Status,
+                    await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, Rule, h.Symbol, key, h.Status,
                         proposal is null ? "No stop suggested: no price history could be read" : $"Stop at {proposal.Trigger:0.##} on {proposal.Quantity:N0} shares: {proposal.Reason}", what), ct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "[Coverage] Decision-log row not written."); }
