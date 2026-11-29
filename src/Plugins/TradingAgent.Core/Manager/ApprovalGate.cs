@@ -143,9 +143,22 @@ public sealed class ApprovalGate
     public (bool WillFireUnattended, string Explanation) DescribeUnattendedPolicy()
     {
         var policy = _policy.Current();
+        var (fires, explanation) = DescribeUnattendedPolicy(policy);
 
+        // Entries off does not change whether a SELL fires, and this answer covers orders of either side,
+        // so it qualifies the answer rather than replacing it: "will NOT send" would be false for every
+        // protective stop and take-profit, which are exactly what the mode keeps working.
+        return policy.TradingStop == TradingAgent.Config.TradingStopMode.EntriesOff
+            ? (fires, explanation + " Entries are switched off, so a BUY will be refused; sells that reduce a "
+                                  + "position still go.")
+            : (fires, explanation);
+    }
+
+    private (bool WillFireUnattended, string Explanation) DescribeUnattendedPolicy(
+        TradingAgent.Config.TradingPolicySnapshot policy)
+    {
         if (policy.KillSwitch)
-            return (false, "The kill switch is active: nothing will be sent.");
+            return (false, "The kill switch is active (FullStop): nothing will be sent, protective stops included.");
 
         if (!policy.AutoExecute)
             return (false, "AutoExecute is off, so no order will be submitted regardless of approval mode.");
@@ -190,6 +203,12 @@ public sealed class ApprovalGate
     /// question this class exists to answer.
     /// </para>
     /// </summary>
+    /// <summary>
+    /// The approval source for the protection path: the stop worker's native stops and missed-stop sales, and the
+    /// monitor's local backstops. Authorised as a standing instruction in ApprovalRequired; see <see cref="Evaluate"/>.
+    /// </summary>
+    public const string ProtectionSource = "protective-stop";
+
     public ApprovalDecision Decide(
         IReadOnlyList<IReadOnlyList<TradingSignal>> groups,
         string? sourceMessage,
@@ -223,8 +242,16 @@ public sealed class ApprovalGate
         if (policy.KillSwitch)
         {
             Disarm("kill-switch");
-            return ApprovalDecision.Denied("The kill switch is active.");
+            return ApprovalDecision.Denied("The kill switch is active (FullStop).");
         }
+
+        // Entries off refuses a group that BUYS and nothing else: protective stops, take-profits and exits
+        // keep their authorisation, which is the whole point of the mode. The approval window is left
+        // armed, since a SELL may still need it.
+        if (policy.TradingStop == TradingAgent.Config.TradingStopMode.EntriesOff
+            && groups.SelectMany(g => g).Any(o => string.Equals(o.Action?.Trim(), "BUY", StringComparison.OrdinalIgnoreCase)))
+            return ApprovalDecision.Denied(
+                "Entries are switched off (EntriesOff): no BUY is sent; sells that reduce a position still are.");
 
         // A manual-only symbol outranks the execution mode, and is therefore checked BEFORE the
         // BoundedAuto exit below — which returns "no approval needed" and would otherwise wave through
@@ -257,6 +284,22 @@ public sealed class ApprovalGate
             return ApprovalDecision.NotRequired(
                 "Execution mode is BoundedAuto: unattended execution is authorised by the mode itself, "
                 + "within the risk engine's limits.");
+        }
+
+        // Protection is a standing instruction, not a new trade (plan step 6, 2026-11-28). PSX clears every resting order
+        // at the close, so a protective stop is re-placed every session; asking a person to approve each re-placement
+        // means a position is unprotected every morning until somebody clicks — which is what "Always" did, for every
+        // stop and every local backstop, the moment an account was in ApprovalRequired. Only the protection path is
+        // authorised here, and only for orders that SELL (on the cash market a sell can only reduce a position); the
+        // kill switch, entries-off and manual-only checks above still apply, and entries, take-profits and other exits
+        // still wait for a person. A real intent is minted, as a clicked approval would, because the execution
+        // boundary accepts nothing else in this mode.
+        if (string.Equals(context.Source, ProtectionSource, StringComparison.OrdinalIgnoreCase)
+            && groups.SelectMany(g => g).All(o => string.Equals(o.Action?.Trim(), "SELL", StringComparison.OrdinalIgnoreCase)))
+        {
+            return ApprovalDecision.Authorized(
+                Mint(groups, sourceMessage, policy.Version, ProtectionSource),
+                "A protective stop is the owner's standing instruction; it is placed without asking each time.");
         }
 
         var mode = (approval.Mode ?? "Always").Trim();
@@ -357,6 +400,22 @@ public sealed class ApprovalGate
             Mint(groups, sourceMessage, policy.Version, "approval-auto"),
             $"Auto-approved within configured caps "
             + $"(severity {context.AlertSeverity ?? "n/a"}, {orders.Count} order(s)).");
+    }
+
+    /// <summary>
+    /// The approval a person gives by clicking "execute" on exact orders shown to them — a proposal, today. In
+    /// ApprovalRequired that click IS the asking the mode exists for, so it gets the same single-use intent the host's
+    /// approval prompt produces (plan step 10: without it, every exit proposal was unexecutable in ApprovalRequired, the
+    /// mode new accounts start in). The kill switch, entries-off and the risk engine still apply at the boundary.
+    /// </summary>
+    public ExecutionAuthorization AuthorizeAttended(
+        IReadOnlyList<IReadOnlyList<TradingSignal>> groups, string sourceMessage, string actor)
+    {
+        var intent = ApprovalIntent.Create(groups, sourceMessage, _policy.Current().Version,
+            TimeSpan.FromSeconds(Math.Max(10, _options.Value.ApprovalIntentTtlSeconds)));
+        _intents.Register(intent);
+        _logger.LogWarning("[Approval] Approved by {Actor} on the orders shown: intent {IntentId}.", actor, intent.IntentId);
+        return ExecutionAuthorization.HostToolGate(actor, intent);
     }
 
     /// <summary>Auto-approvals used this session, for the status endpoint.</summary>

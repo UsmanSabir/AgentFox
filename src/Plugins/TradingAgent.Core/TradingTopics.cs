@@ -36,6 +36,9 @@ public static class TradingTopics
         $"{OrderPrefix}.{Segment(state, "other")}";
 
     /// <summary>The subject for a position left without a working stop, keyed by why.</summary>
+    /// <summary>The agent has not read the broker account since it started, so it places nothing.</summary>
+    public const string Readiness = "trading.readiness";
+
     public static string Stop(string reasonKey) =>
         $"{StopPrefix}.{Segment(reasonKey, "other")}";
 
@@ -56,6 +59,7 @@ public static class TradingTopics
         NotificationTopics.Register(Stop("closed"), "A protective stop could not be placed while the market is closed.");
         NotificationTopics.Register(Stop("unauthorised"), "A protective stop is blocked by policy or the kill switch.");
         NotificationTopics.Register(Stop("placement-failed"), "A protective stop failed to reach the broker.");
+        NotificationTopics.Register(Readiness, "The broker account has not been read since start, so nothing is placed.");
     }
 
     /// <summary>
