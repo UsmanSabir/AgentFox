@@ -221,6 +221,21 @@ internal sealed class SimCalendar : IMarketCalendar
     }
 
     public bool IsTradingDay(DateOnly date) => true;
+
+    /// <summary>
+    /// The day's sittings (PKT), for rules that ask which sitting is in progress (ExternalCancels). Null by default — as
+    /// a calendar that does not know them — which reads every cancel as the venue's, as before that rule existed.
+    /// </summary>
+    public IReadOnlyList<(TimeOnly Start, TimeOnly End)>? Sittings { get; set; }
+
+    public IReadOnlyList<(TimeOnly Start, TimeOnly End)>? SessionsOn(DateOnly date) => Sittings;
+
+    /// <summary>One sitting that opened <paramref name="minutesAgo"/> minutes ago and runs another two hours.</summary>
+    public void SittingFrom(double minutesAgo)
+    {
+        var now = TimeOnly.FromDateTime(GetStatus().PktNow);
+        Sittings = [(now.Add(TimeSpan.FromMinutes(-minutesAgo)), now.Add(TimeSpan.FromHours(2)))];
+    }
 }
 
 /// <summary>Records every alert with its routing topic instead of delivering it.</summary>

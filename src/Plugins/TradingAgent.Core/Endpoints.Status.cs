@@ -154,6 +154,40 @@ public sealed partial class TradingCoreEndpoints
             return Results.Ok(new { stopId = successor.StopId, replaces = current.StopId, lowered = lowering });
         }).RequireAuthorization("TradingRiskManager");
 
+        // A stop kept off the book (owner, 2026-11-29; ExternalCancels): after its order was cancelled outside Stockji, or
+        // to free the shares for a sale by hand. action: "wait" (off for `minutes`, default ExternalCancelHoldMinutes,
+        // then put back over what is still held), "off-today" (not put back this session), "release" (put back now).
+        // Keeping a stop off leaves the shares unprotected, hence the risk-manager authorisation, as for a move.
+        trading.MapPost("/protective-stops/{stopId}/hold", async (
+            string stopId, StopHoldRequest body, ITradingRepository repository, HttpContext http, CancellationToken ct) =>
+        {
+            var stop = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+                .FirstOrDefault(s => s.StopId == stopId && s.State == "active");
+            if (stop is null)
+                return Results.NotFound(new { error = "not_found", message = "No active protective stop has that id." });
+            if (http.RequestServices.GetService<ProtectiveStopWorker>() is not { } worker)
+                return Results.Problem("The protective-stop worker is not running.", statusCode: 503);
+
+            var kind = (body.Action ?? "").Trim().ToLowerInvariant() switch
+            {
+                "wait" => ExternalCancelHold.Wait,
+                "off-today" => ExternalCancelHold.OffToday,
+                "release" => null,
+                _ => "invalid"
+            };
+            if (kind == "invalid")
+                return Results.BadRequest(new { error = "invalid_action", message = "action is wait, off-today or release." });
+
+            var who = http.User.Identity?.Name ?? "owner";
+            var hold = await worker.SetExternalHoldAsync(stop, kind,
+                $"{who}: {body.Action}{(body.Reason is { Length: > 0 } r ? $" ({r})" : "")}", ct, body.Minutes);
+            return Results.Ok(new
+            {
+                stopId, symbol = stop.Symbol, held = hold is not null, kind = hold?.Kind,
+                untilUtc = hold is { Kind: ExternalCancelHold.Wait } ? hold.UntilUtc : (DateTime?)null
+            });
+        }).RequireAuthorization("TradingRiskManager");
+
         // Whether this account shows the protection UI and gets its alerts (ProtectionFeatures; off by default). The UI
         // reads it once per page; an older agent without this route is read as off.
         trading.MapGet("/protection/features", (ProtectionFeatures features) =>

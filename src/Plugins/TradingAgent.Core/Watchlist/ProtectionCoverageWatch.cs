@@ -71,14 +71,36 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         var armed = (await repository.GetArmedOrdersAsync(armedOnly: true, ct))
             .Where(o => o.Action.Equals("SELL", StringComparison.OrdinalIgnoreCase)).ToList();
 
+        var holds = services.GetService<TradingAgent.Trading.ProtectiveStopWorker>()?.ExternalHolds
+                    ?? new Dictionary<string, ExternalCancelHold>(StringComparer.Ordinal);
         var holdings = snapshot.Positions.Where(p => p.Quantity > 0)
             .Select(p => ProtectionCoverage.Classify(p.Symbol.ToUpperInvariant(), (int)Math.Floor(p.Quantity),
                 stops.Where(x => x.Symbol.Equals(p.Symbol, StringComparison.OrdinalIgnoreCase)).ToList(),
                 armed.Where(o => o.Symbol.Equals(p.Symbol, StringComparison.OrdinalIgnoreCase)).ToList(), native, today))
+            .Select(h => WithHolds(h, holds))
             .OrderBy(h => h.Symbol, StringComparer.Ordinal)
             .ToList();
         return new CoverageReport(true, snapshot.Healthy, snapshot.CheckedUtc, native, holdings, proposals,
             snapshot.Healthy ? null : snapshot.Reason);
+    }
+
+    /// <summary>
+    /// Marks every stop kept off the book (ExternalCancels) and says so in the holding's warnings: an active stop that is
+    /// not at the broker must not read as protection.
+    /// </summary>
+    internal static HoldingCoverage WithHolds(HoldingCoverage h, IReadOnlyDictionary<string, ExternalCancelHold> holds)
+    {
+        if (!h.Stops.Any(s => holds.ContainsKey(s.StopId))) return h;
+        var warnings = h.Warnings.ToList();
+        var stops = h.Stops.Select(s =>
+        {
+            if (!holds.TryGetValue(s.StopId, out var hold)) return s;
+            warnings.Add(hold.Kind == ExternalCancelHold.OffToday
+                ? $"The stop at {s.Trigger:0.##} is kept off today at your request: nothing protects these shares until the next session."
+                : $"The stop at {s.Trigger:0.##} was cancelled outside Stockji; it comes back at about {PsxTime.Now(hold.UntilUtc):HH:mm} PKT.");
+            return s with { HoldKind = hold.Kind, HeldUntilUtc = hold.Kind == ExternalCancelHold.Wait ? hold.UntilUtc : null };
+        }).ToList();
+        return h with { Stops = stops, Warnings = warnings };
     }
 
     /// <summary>One pass. Internal for tests: returns the symbols newly alerted.</summary>

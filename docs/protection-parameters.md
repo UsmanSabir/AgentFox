@@ -29,6 +29,8 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 | `ProtectiveStopAbsenceConfirmSeconds` | `60` | seconds | — | How long an order missing with no recorded reason must stay missing before it counts as gone. |
 | `ProtectiveStopMissedGraceSeconds` | `120` | seconds | — | How long a triggered stop may rest unfilled before it is reported missed (and sold at market if opted in). |
 | `ProtectiveStopRealertMinutes` | `15` | minutes | — | Repeat interval for 'stop refused' alerts while the stop stays unplaced. 0 = once a session. |
+| `ExternalCancelHoldMinutes` | `15` | minutes | — | A stop cancelled outside Stockji (one order, mid-sitting, no halt or break) stays off this long, then comes back. |
+| `ExternalCancelBurstSeconds` | `60` | seconds | — | Stop orders leaving within this window of each other are the venue's (a halt), never held. |
 | `ProtectiveStopCatastrophicPercent` | `5` | % below the trigger | — | Default catastrophic level; a position plan may set its own. |
 | `StopLimitOffsetPct` | `1` | % below the trigger | — | Default distance of a stop-limit's limit below its trigger; a position plan may set its own. |
 

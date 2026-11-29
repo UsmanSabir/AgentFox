@@ -210,6 +210,20 @@ public class TradingAgentOptions
     /// </summary>
     public int ProtectiveStopRealertMinutes { get; set; } = 15;
 
+    /// <summary>
+    /// Minutes a protective stop is kept off the book after its order was cancelled outside Stockji — one order, during
+    /// the sitting, not in a halt, the Friday break or a burst (TradingAgent.Watchlist.ExternalCancels) — so the owner
+    /// can sell by hand without the stop coming straight back and the broker refusing the sale. Then it is put back
+    /// over whatever is still held. Default 15 (owner, 2026-11-29). Acts only with live coverage On.
+    /// </summary>
+    public int ExternalCancelHoldMinutes { get; set; } = 15;
+
+    /// <summary>
+    /// Stop orders leaving the book within this many seconds of one another are the venue clearing them (a halt), not
+    /// the owner cancelling one: never held. Default 60.
+    /// </summary>
+    public int ExternalCancelBurstSeconds { get; set; } = 60;
+
     /// <summary>How often active good-until-expiry order intents reconcile their DAY orders.</summary>
     public int PersistentOrderPollSeconds { get; set; } = 60;
 

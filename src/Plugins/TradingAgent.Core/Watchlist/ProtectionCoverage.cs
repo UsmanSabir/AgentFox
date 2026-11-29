@@ -21,7 +21,10 @@ public static class CoverageStatus
 public sealed record ArmedSellLabel(string ArmedId, string Label, int Quantity, decimal? TriggerPrice, string TriggerKind,
     string? ProtectiveStopId, string? Note);
 
-public sealed record CoverageStop(string StopId, decimal Trigger, decimal Limit, int Quantity, bool PlacedToday);
+/// <param name="HoldKind">Set while the stop is kept off the book (ExternalCancels): <c>wait</c> until
+/// <paramref name="HeldUntilUtc"/>, or <c>off-today</c>.</param>
+public sealed record CoverageStop(string StopId, decimal Trigger, decimal Limit, int Quantity, bool PlacedToday,
+    string? HoldKind = null, DateTime? HeldUntilUtc = null);
 
 public sealed record HoldingCoverage(
     string Symbol,

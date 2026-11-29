@@ -89,6 +89,10 @@ public sealed record ProtectHoldingRequest(string? Symbol, decimal? Trigger, dec
 public sealed record MoveStopRequest(decimal? Trigger, decimal? Limit, bool? ConfirmLower = null, string? Reason = null,
     int? DesiredQuantity = null);
 
+/// <summary>Keep a protective stop off the book: <c>wait</c> (for <paramref name="Minutes"/>), <c>off-today</c>, or
+/// <c>release</c> to put it back now.</summary>
+public sealed record StopHoldRequest(string? Action, int? Minutes = null, string? Reason = null);
+
 /// <summary>A position plan to save, and the version it was read at (0 for a new plan).</summary>
 public sealed record PositionPlanRequest(TradingAgent.Watchlist.PositionPlan Plan, int ExpectedVersion);
 
