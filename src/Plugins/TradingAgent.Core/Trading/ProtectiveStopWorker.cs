@@ -1279,6 +1279,29 @@ public sealed class ProtectiveStopWorker
         // rather than guessed at.
         var submissionClock = System.Diagnostics.Stopwatch.StartNew();
         var result = await _manager.ExecuteGroupsAsync(groups, key, approval.Authorization, ct);
+
+        // A replay of an order that has since left the book is history, not this placement (StaleReplayOrderNo).
+        // Bounded: each round names the order it follows, so a stop stood down twice in a day takes two.
+        for (var round = 0; round < 5 && StaleReplayOrderNo(result, stop.Symbol, resting) is { } gone; round++)
+        {
+            _logger.LogWarning(
+                "[ProtectiveStops] {StopId} ({Symbol}): the placement was answered with order {Gone} from earlier today, "
+                + "which is no longer in the book (the stop was stood down since). Placing a new order.",
+                stop.StopId, stop.Symbol, gone);
+            key = $"{key}:after:{gone}";
+            var again = _approvals.Decide(
+                groups, key, new ApprovalContext(null, "protective-stop", stop.OperatorOriginated));
+            if (!again.MayProceed)
+            {
+                result = result with
+                {
+                    Executed = false, IsReplay = false, Groups = [],
+                    Reason = $"The re-placement after order {gone} left the book was not authorised: {again.Reason}"
+                };
+                break;
+            }
+            result = await _manager.ExecuteGroupsAsync(groups, key, again.Authorization, ct);
+        }
         submissionClock.Stop();
         var order  = result.Groups.FirstOrDefault()?.FirstOrDefault();
 
@@ -1446,6 +1469,37 @@ public sealed class ProtectiveStopWorker
         + (stop.LastPlacedSessionDate == today && stop.LastOrderNo is { Length: > 0 } previous
             ? $"after:{previous.Trim()}"
             : "first");
+
+    /// <summary>
+    /// The order number a placement REPLAYED when that order is no longer in the book, or null.
+    ///
+    /// <para>
+    /// <b>Why a replay can be stale.</b> <see cref="PlacementSourceKey"/> names the last order placed today, and
+    /// that record is cleared whenever the stop's order is cancelled on purpose — a release for a sell is the
+    /// common case. A stop re-placed afterwards for the same quantity therefore asks the same key as this morning's
+    /// placement, and the boundary answers with that placement's result: an order that was cancelled. Measured by
+    /// <c>AStopStoodDownForASellThatNeverHappenedIsPlacedAgainTheSameDay</c>: the worker logged "PLACED as order
+    /// 0411XK1" for the cancelled order and the position stayed bare.
+    /// </para>
+    ///
+    /// <para>
+    /// <b>Why a replay is not simply refused.</b> It is also the crash case the key exists for: the broker took the
+    /// order and the process died before the stop recorded it. Then the replayed order IS resting, and placing again
+    /// would put two stops over one holding. So the book decides: resting means the replay is the truth; absent
+    /// means it is history. An unreadable book decides nothing, so the replay stands — the safe side, since it can
+    /// only leave a stop unplaced for a pass, never place a second one.
+    /// </para>
+    /// </summary>
+    internal static string? StaleReplayOrderNo(
+        TradingExecutionResult result, string symbol, IReadOnlyList<RestingOrder>? resting)
+    {
+        if (!result.IsReplay || resting is null) return null;
+        if (result.Groups.FirstOrDefault()?.FirstOrDefault() is not { Success: true, OrderId: { Length: > 0 } orderNo })
+            return null;
+        return resting.Any(r => r.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase) && r.Is(orderNo))
+            ? null
+            : orderNo.Trim();
+    }
 
     // ── Supersession ────────────────────────────────────────────────────────────
 

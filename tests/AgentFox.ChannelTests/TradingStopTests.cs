@@ -210,4 +210,25 @@ public sealed class TradingStopTests
         Assert.AreEqual(first, yesterdays, "yesterday's order is gone with yesterday; today starts first again");
         StringAssert.EndsWith(afterOne, ":after:0411XK7");
     }
+
+    private static TradingExecutionResult Placed(bool replay, string orderNo = "0411XK1") =>
+        new(true, replay, "e1", "v1", "ok",
+            [[new TradingAgent.Models.OrderResult { Success = true, OrderId = orderNo, Symbol = "OGDC", Action = "SELL" }]]);
+
+    private static RestingOrder Resting(string symbol, string orderNo) =>
+        new(symbol, "SELL", "STOPLOSS", 50, 100m, orderNo, "row");
+
+    [TestMethod]
+    public void AReplayOfAnOrderThatLeftTheBookIsStale_AndOneStillRestingIsTheTruth()
+    {
+        Assert.AreEqual("0411XK1", ProtectiveStopWorker.StaleReplayOrderNo(Placed(true), "OGDC", []),
+            "stood down earlier today: the replayed order is history");
+        Assert.IsNull(ProtectiveStopWorker.StaleReplayOrderNo(Placed(true), "OGDC", [Resting("OGDC", "0411XK1")]),
+            "the crash case: the broker holds it and the stop never recorded it, so the replay is right");
+        Assert.AreEqual("0411XK1", ProtectiveStopWorker.StaleReplayOrderNo(Placed(true), "OGDC", [Resting("PPL", "0411XK1")]),
+            "a short number on another stock is another order");
+        Assert.IsNull(ProtectiveStopWorker.StaleReplayOrderNo(Placed(true), "OGDC", null),
+            "an unreadable book decides nothing: never risk a second stop");
+        Assert.IsNull(ProtectiveStopWorker.StaleReplayOrderNo(Placed(false), "OGDC", []), "not a replay");
+    }
 }
