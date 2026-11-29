@@ -23,6 +23,8 @@
     TrendingUp,
     LineChart,
     Globe,
+    ShieldCheck,
+    Target,
     type Icon as IconType
   } from 'lucide-svelte';
 
@@ -55,7 +57,9 @@
     'database':    Database,
     'bot':         Bot,
     'puzzle':      Puzzle,
-    'cpu':         Cpu
+    'cpu':         Cpu,
+    'shield':      ShieldCheck,
+    'target':      Target
   };
 
   let pluginItems: { href: string; label: string; icon: typeof IconType }[] = $state([]);

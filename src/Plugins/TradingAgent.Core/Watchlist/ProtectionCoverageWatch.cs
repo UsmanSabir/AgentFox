@@ -176,7 +176,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
                 try
                 {
                     await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, Rule, h.Symbol, null, h.Status,
-                        proposal is null ? "no level: no price history was read" : $"stop {proposal.Trigger:0.##} on {proposal.Quantity} ({proposal.Reason})", what), ct);
+                        proposal is null ? "No stop suggested: no price history could be read" : $"Stop at {proposal.Trigger:0.##} on {proposal.Quantity:N0} shares: {proposal.Reason}", what), ct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "[Coverage] Decision-log row not written."); }
             }
