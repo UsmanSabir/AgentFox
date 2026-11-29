@@ -9,6 +9,7 @@ using TradingAgent.Config;
 using TradingAgent.Market;
 using TradingAgent.Persistence;
 using TradingAgent.Reconciliation;
+using TradingAgent.Research;
 
 namespace TradingAgent.Watchlist;
 
@@ -23,7 +24,8 @@ public sealed record CoverageReport(
     bool NativeStops,
     IReadOnlyList<HoldingCoverage> Holdings,
     IReadOnlyDictionary<string, ProposedStop> Proposals,
-    string? Reason = null);
+    string? Reason = null,
+    IReadOnlyDictionary<string, decimal>? Prices = null);
 
 /// <summary>
 /// The P0 coverage watch (owner, 2026-11-28): every two minutes, the protection status of every holding. A holding that
@@ -81,7 +83,33 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             .OrderBy(h => h.Symbol, StringComparer.Ordinal)
             .ToList();
         return new CoverageReport(true, snapshot.Healthy, snapshot.CheckedUtc, native, holdings, proposals,
-            snapshot.Healthy ? null : snapshot.Reason);
+            snapshot.Healthy ? null : snapshot.Reason, await PricesAsync(services, holdings.Select(h => h.Symbol), ct));
+    }
+
+    /// <summary>
+    /// The last price of each holding, so the page can show how far each stop sits below it. Best effort and quick: the
+    /// merged quote snapshot (broker feed, then the PSX market watch, which still prices every stock after the close);
+    /// a symbol without a positive price is left out rather than shown as zero, and a failed or slow read leaves all out.
+    /// </summary>
+    internal static async Task<IReadOnlyDictionary<string, decimal>> PricesAsync(IServiceProvider services,
+        IEnumerable<string> symbols, CancellationToken ct)
+    {
+        var prices = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        if (services.GetService<CompositeLiveQuoteSource>() is not { } source) return prices;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(4));
+            var quotes = (await source.GetQuotesAsync(timeout.Token)).Quotes;
+            foreach (var symbol in symbols)
+                if (quotes.TryGetValue(symbol, out var q) && q.Current is > 0m and var price) prices[symbol] = price;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            services.GetService<ILogger<ProtectionCoverageWatch>>()?.LogDebug(ex, "[Coverage] Prices for the coverage report were not read.");
+        }
+        return prices;
     }
 
     /// <summary>
