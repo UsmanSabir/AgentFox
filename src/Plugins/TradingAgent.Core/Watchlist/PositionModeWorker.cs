@@ -111,8 +111,9 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                 if (_lastAdvised.TryGetValue(symbol, out var before) && before == a.Level) continue;   // said already
                 _lastAdvised[symbol] = a.Level;
                 advice.Add(a);
-                await RecordAsync(repository, StopRule, symbol, trigger is { } t ? $"stop {t:0.##}" : "no stop",
-                    $"{a.Kind} {a.Level:0.##}", $"{PositionModes.Effective(plan)}: {a.Reason}.", ct);
+                await RecordAsync(repository, StopRule, symbol, trigger is { } t ? $"Stop at {t:0.##}" : "No stop",
+                    trigger is not null ? $"Raise it to {a.Level:0.##}" : $"Place a stop at {a.Level:0.##}",
+                    $"{PositionModes.Effective(plan)}: {a.Reason}.", ct);
                 await NotifyAsync($"🛡️ **Stop advice — {symbol}** ({PositionModes.Effective(plan)})\n"
                     + $"• {(trigger is { } tt ? $"Raise the stop from {tt:0.##} to {a.Level:0.##}" : $"Place a stop at {a.Level:0.##}")}: {a.Reason}.\n"
                     + "_Advice only: nothing was changed. Apply it from the stop, or leave the stop where it is._");
