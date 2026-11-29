@@ -46,6 +46,7 @@ internal sealed class ProtectionHarness : IDisposable
     public AhkConfig Ahk { get; }
     public SqliteTradingRepository Repository { get; }
     public TradingManager Manager { get; }
+    public ApprovalGate Approvals => _approvals;
     public ProtectiveStopWorker Worker { get; private set; }
 
     public ProtectionHarness(decimal maxOrderValuePkr, params string[] symbols)
