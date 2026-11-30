@@ -258,10 +258,11 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             {
                 var last = reading.Closes[^1].Close;
                 var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
-                var level = PositionModes.InvestmentCatastrophicLevel(weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct);
                 buyRates ??= await CachedBuyRatesAsync(ct);
-                if (PositionModes.AdviseStop(plan, currentTrigger: null, last, reading.Atr, null, level, options,
-                        buyRates.TryGetValue(h.Symbol, out var buy) ? buy : null) is { } a)
+                decimal? buy = buyRates.TryGetValue(h.Symbol, out var rate) ? rate : null;
+                var level = PositionModes.InvestmentCatastrophicLevel(weekly, plan.OpenedOn,
+                    options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, PositionModes.PeakCap(buy, last));
+                if (PositionModes.AdviseStop(plan, currentTrigger: null, last, reading.Atr, null, level, options, buy) is { } a)
                     proposal = new ProposedStop(h.Symbol, PositionModes.Effective(plan), a.Level,
                         PositionPlans.LimitFor(a.Level, plan, options.StopLimitOffsetPct), h.Held - h.CoveredQuantity, a.Reason, DateTime.UtcNow);
             }

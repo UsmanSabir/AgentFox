@@ -82,7 +82,9 @@ public static class ProtectionParameters
         new("Position modes", "StopFallback.MinAtrBelowClose", "× ATR14",
             "The buy-rate fallback is used only at least this far under the last close; else the percent fallback."),
         new("Position modes", "StopFallback.BelowClosePct", "% below the last close",
-            "The last-resort fallback proposal."),
+            "The last-resort fallback proposal; INVESTMENT: below the lower of the buy rate and the last close."),
+        new("Position modes", "StopFallback.MinAtrBelowPrice", "× ATR14",
+            "A first stop proposed closer than this to the price (lower of last close and buy rate) is replaced by the fallback. 0 = off."),
         new("Position modes", "InvestmentMode.WeeklyAverageWeeks", "weeks",
             "INVESTMENT: a weekly close below this average proposes an exit (first close below only)."),
 
