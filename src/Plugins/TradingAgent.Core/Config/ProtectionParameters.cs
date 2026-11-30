@@ -29,6 +29,12 @@ public static class ProtectionParameters
             "The day's loss at which new buys switch off until the next session. 0 = off.", "dailyLossLimitPct"),
         new("Trading stop", "DailyLossLimitPkr", "PKR", "The same as an amount; the first limit reached applies. 0 = off.", "dailyLossLimitPkr"),
 
+        new("Protective stops", "ProtectiveStopAction", "Place / Alert / Ask",
+            "What a stop does at its trigger. Place rests it at the broker. Alert and Ask place nothing there and watch the "
+            + "price here: Alert tells you and sells nothing; Ask files a sell proposal for you to approve. Needs the "
+            + "protection features on.", "protectiveStopAction"),
+        new("Protective stops", "ProtectiveStopAskMinutes", "minutes",
+            "Ask: how long the sell proposal waits for approval before it lapses with nothing sold."),
         new("Protective stops", "ProtectiveStopPollMinutes", "minutes", "Time between stop passes inside a session."),
         new("Protective stops", "ProtectiveStopLiveCoverage", "Off / Shadow / On",
             "Read coverage from the book order by order, re-placing a stop whose order left it mid-session."),

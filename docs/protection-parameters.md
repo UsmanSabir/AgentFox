@@ -23,6 +23,8 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 
 | Parameter | Default | Unit | Settings key | Meaning |
 |---|---|---|---|---|
+| `ProtectiveStopAction` | `Place` | Place / Alert / Ask | `protectiveStopAction` | What a stop does at its trigger. Place rests it at the broker. Alert and Ask place nothing there and watch the price here: Alert tells you and sells nothing; Ask files a sell proposal for you to approve. Needs the protection features on. |
+| `ProtectiveStopAskMinutes` | `15` | minutes | — | Ask: how long the sell proposal waits for approval before it lapses with nothing sold. |
 | `ProtectiveStopPollMinutes` | `3` | minutes | — | Time between stop passes inside a session. |
 | `ProtectiveStopLiveCoverage` | `Shadow` | Off / Shadow / On | — | Read coverage from the book order by order, re-placing a stop whose order left it mid-session. |
 | `ProtectiveStopPropagationSeconds` | `60` | seconds | — | After a placement, how long an order may be missing from the book and still count as covering. |

@@ -190,8 +190,14 @@ public sealed partial class TradingCoreEndpoints
 
         // Whether this account shows the protection UI and gets its alerts (ProtectionFeatures; off by default). The UI
         // reads it once per page; an older agent without this route is read as off.
-        trading.MapGet("/protection/features", (ProtectionFeatures features) =>
-            Results.Ok(new { enabled = features.Enabled, setting = ProtectionFeatures.SettingKey }));
+        // stopAction is the EFFECTIVE value (Place whenever the features are off), so the page never shows a choice that
+        // is not in force; stopActionSetting is the Settings key the page writes.
+        trading.MapGet("/protection/features", (ProtectionFeatures features, ProtectiveStopActionSetting stopAction) =>
+            Results.Ok(new
+            {
+                enabled = features.Enabled, setting = ProtectionFeatures.SettingKey,
+                stopAction = stopAction.Current.ToString(), stopActionSetting = ProtectiveStopActionSetting.SettingKey
+            }));
 
         // P0 coverage (owner, 2026-11-28): every holding's protection status, armed sells labelled, proposed stops.
         trading.MapGet("/protection/coverage", async (HttpContext http, CancellationToken ct) =>

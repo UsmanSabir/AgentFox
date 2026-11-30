@@ -97,6 +97,21 @@ public sealed class TradingPluginConfigDefinitionProvider : IPluginConfigDefinit
                 },
                 new PluginConfigFieldDefinition
                 {
+                    Key = ProtectiveStopActionSetting.SettingKey,
+                    Label = "Protective stops",
+                    Description = "What a protective stop does at its trigger. Place: the stop rests at the broker and works " +
+                                  "even while the agent is down (the default). Alert: nothing is placed; you are told when " +
+                                  "the price reaches the stop and nothing is sold. Ask: nothing is placed; at the stop you " +
+                                  "get a sell proposal to approve, and if you do not approve it in time nothing is sold. " +
+                                  "Alert and Ask work only while the agent runs, and a fast fall or a gap can pass the level " +
+                                  "first. Needs the protection features on. A stop already at the broker stays there until " +
+                                  "it is cancelled or the session ends.",
+                    Type = "select",
+                    DefaultValue = options.ProtectiveStopAction.ToString(),
+                    Options = ["Place", "Alert", "Ask"]
+                },
+                new PluginConfigFieldDefinition
+                {
                     Key = "exitRulesAction",
                     Label = "Exit rules",
                     Description = "What a position plan's exit rules do when they fire. Propose: a trade proposal you " +
