@@ -37,7 +37,11 @@ public sealed record TradingHealthReport(
     int OpenStops,
     IReadOnlyList<ProtectiveStopWorker.UnprotectedStop> Unprotected,
     string TradingStop,
-    string ExecutionMode);
+    string ExecutionMode,
+    string? LiveCoverageRollout = null,
+    DateTime? LastHaltStartUtc = null,
+    DateTime? LastHaltEndUtc = null,
+    DateTime? BackstopsHeldUntilUtc = null);
 
 public static class TradingHealth
 {
@@ -125,6 +129,11 @@ public sealed class TradingHealthReporter(
             brokerState?.LastMarketStatus, brokerState?.LastMarketStatusAtUtc,
             rec.Supported && rec.Healthy, rec.Supported ? rec.CheckedUtc : null, reconciliation.HasBeenHealthy,
             quotes?.LastPricedUtc, health?.LastPassUtc, health?.OpenStops ?? 0, health?.Unprotected ?? [],
-            current.TradingStop.ToWire(), current.ExecutionMode);
+            current.TradingStop.ToWire(), current.ExecutionMode,
+            options.Value.ProtectiveStopLiveCoverage.ToString(),
+            marketPhase?.LastHalt?.StartUtc, marketPhase?.LastHalt?.EndUtc,
+            // Backstops wait out the settling minutes after a reopen; held only with halt handling On (Shadow logs it).
+            marketPhase?.Current is { Phase: MarketPhase.ReopenSettling } settling
+                ? settling.SinceUtc.AddMinutes(Math.Max(0, options.Value.ReopenBackstopHoldMinutes)) : null);
     }
 }

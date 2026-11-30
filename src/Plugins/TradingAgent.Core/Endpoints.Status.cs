@@ -199,6 +199,22 @@ public sealed partial class TradingCoreEndpoints
                 stopAction = stopAction.Current.ToString(), stopActionSetting = ProtectiveStopActionSetting.SettingKey
             }));
 
+        // Every protection parameter as it is NOW (gap review GAP 3, owner 2026-11-30): the catalog with each one's current
+        // value, and whether Settings set it. Read only: switching a rule stays an owner decision, rule by rule.
+        trading.MapGet("/protection/rules", (IOptions<TradingAgentOptions> options, PluginConfigManager configs) =>
+        {
+            var runtime = configs.GetConfig("trading-agent");
+            return Results.Ok(new
+            {
+                rules = ProtectionParameters.All.Select(p =>
+                {
+                    var (value, fromSettings) = ProtectionParameters.CurrentOf(p, options.Value, runtime);
+                    return new { group = p.Group, path = p.Path, unit = p.Unit, meaning = p.Meaning, settingsKey = p.RuntimeKey,
+                        value, fromSettings, @default = ProtectionParameters.DefaultOf(p) };
+                })
+            });
+        });
+
         // P0 coverage (owner, 2026-11-28): every holding's protection status, armed sells labelled, proposed stops.
         trading.MapGet("/protection/coverage", async (HttpContext http, CancellationToken ct) =>
             Results.Ok(await ProtectionCoverageWatch.ReadAsync(http.RequestServices, ct)));
