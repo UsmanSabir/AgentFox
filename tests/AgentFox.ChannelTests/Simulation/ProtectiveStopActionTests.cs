@@ -148,6 +148,42 @@ public sealed class ProtectiveStopActionTests
         Assert.IsNull(ProtectiveStopTriggerHandler.DeadlineOf(without.RootElement), "the queue's TTL alone applies");
     }
 
+    // ── What the Protection page is told ─────────────────────────────────────
+
+    [TestMethod]
+    public async Task ThePageCallsAStopProtectedOnlyWhileItsOrderIsAtTheBroker()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+
+        Assert.AreEqual(TradingAgent.Watchlist.CoverageStatus.Pending, (await CoverageAsync(h)).Status, "nothing placed yet");
+
+        await h.RunPassAsync();
+        var placed = await CoverageAsync(h);
+        Assert.AreEqual((TradingAgent.Watchlist.CoverageStatus.Protected, 100), (placed.Status, placed.AtBrokerQuantity));
+
+        h.Options.ProtectiveStopAction = ProtectiveStopAction.Alert;
+        var watched = await CoverageAsync(h);
+        Assert.AreEqual(TradingAgent.Watchlist.CoverageStatus.Watched, watched.Status,
+            "Alert me: the order placed this morning still rests, but the page must not promise a sale");
+        Assert.AreEqual(100, watched.CoveredQuantity, "and it is still a stop, so nothing proposes another");
+    }
+
+    private static async Task<HoldingCoverage> CoverageAsync(ProtectionHarness h)
+    {
+        var state = new TradingAgent.Reconciliation.TradingReconciliationState();
+        state.Update(await h.Broker.ReadSnapshotAsync());
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, state);
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<TradingAgent.Market.IMarketCalendar>(services, h.Calendar);
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<TradingAgent.Persistence.ITradingRepository>(services, h.Repository);
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, h.Worker);
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, h.StopAction);
+        using var provider = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services);
+        var report = await ProtectionCoverageWatch.ReadAsync(provider, CancellationToken.None);
+        return report.Holdings.Single(x => x.Symbol == Symbol);
+    }
+
     private static async Task<ArmedOrder> BackstopAsync(ProtectionHarness h, string stopId) =>
         (await h.Repository.GetArmedOrdersAsync(armedOnly: true)).Single(o => o.ProtectiveStopId == stopId);
 }

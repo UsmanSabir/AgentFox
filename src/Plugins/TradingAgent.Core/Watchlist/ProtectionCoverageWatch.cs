@@ -26,7 +26,9 @@ public sealed record CoverageReport(
     IReadOnlyDictionary<string, ProposedStop> Proposals,
     string? Reason = null,
     IReadOnlyDictionary<string, decimal>? Prices = null,
-    IReadOnlyDictionary<string, decimal>? BuyPrices = null);
+    IReadOnlyDictionary<string, decimal>? BuyPrices = null,
+    string? StopAction = null,
+    bool? MarketOrdersAllowed = null);
 
 /// <summary>
 /// The P0 coverage watch (owner, 2026-11-28): every two minutes, the protection status of every holding. A holding that
@@ -96,18 +98,30 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         var armed = (await repository.GetArmedOrdersAsync(armedOnly: true, ct))
             .Where(o => o.Action.Equals("SELL", StringComparison.OrdinalIgnoreCase)).ToList();
 
-        var holds = services.GetService<TradingAgent.Trading.ProtectiveStopWorker>()?.ExternalHolds
-                    ?? new Dictionary<string, ExternalCancelHold>(StringComparer.Ordinal);
+        var worker = services.GetService<TradingAgent.Trading.ProtectiveStopWorker>();
+        var holds = worker?.ExternalHolds ?? new Dictionary<string, ExternalCancelHold>(StringComparer.Ordinal);
+
+        // Where each stop's order is NOW (owner, 2026-11-30): only what rests at the broker is shown as protected.
+        // Without the stop worker (a host that does not run it) nothing is known, so nothing is claimed.
+        var action = ProtectiveStopActionSetting.Of(services.GetService<ProtectiveStopActionSetting>());
+        var stranded = worker?.Stranded;
+        var now = DateTime.UtcNow;
+        var placements = stops.ToDictionary(x => x.StopId, x => ProtectionCoverage.PlacementOf(x, today, now,
+            watchedHere: action != ProtectiveStopAction.Place, heldOff: holds.ContainsKey(x.StopId),
+            stranded: stranded is not null && stranded.TryGetValue(x.StopId, out var st) ? st : null), StringComparer.Ordinal);
+
         var holdings = snapshot.Positions.Where(p => p.Quantity > 0)
             .Select(p => ProtectionCoverage.Classify(p.Symbol.ToUpperInvariant(), (int)Math.Floor(p.Quantity),
                 stops.Where(x => x.Symbol.Equals(p.Symbol, StringComparison.OrdinalIgnoreCase)).ToList(),
-                armed.Where(o => o.Symbol.Equals(p.Symbol, StringComparison.OrdinalIgnoreCase)).ToList(), native, today))
+                armed.Where(o => o.Symbol.Equals(p.Symbol, StringComparison.OrdinalIgnoreCase)).ToList(), native, today,
+                worker is null ? null : placements))
             .Select(h => WithHolds(h, holds))
             .OrderBy(h => h.Symbol, StringComparer.Ordinal)
             .ToList();
         return new CoverageReport(true, snapshot.Healthy, snapshot.CheckedUtc, native, holdings, proposals,
             snapshot.Healthy ? null : snapshot.Reason, await PricesAsync(services, holdings.Select(h => h.Symbol), ct),
-            await HeldBuyPricesAsync(services, holdings.Select(h => h.Symbol), ct));
+            await HeldBuyPricesAsync(services, holdings.Select(h => h.Symbol), ct),
+            action.ToString(), worker?.MarketOrdersAllowed);
     }
 
     /// <summary>Each holding's average buy rate, from the watch's ten-minute cache; none without the watch.</summary>
