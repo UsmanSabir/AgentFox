@@ -117,24 +117,41 @@ public static class ProtectionParameters
     ];
 
     /// <summary>The default of one parameter, read from a fresh options object, as text.</summary>
-    public static string DefaultOf(ProtectionParameter p)
+    public static string DefaultOf(ProtectionParameter p) => Text(Read(new TradingAgentOptions(), p.Path));
+
+    /// <summary>
+    /// What one parameter is NOW (gap review GAP 3, owner 2026-11-30): the Settings value when its key is set and readable,
+    /// else the configured one. <c>FromSettings</c> says which. Display only: every consumer keeps reading its own source.
+    /// </summary>
+    public static (string Value, bool FromSettings) CurrentOf(ProtectionParameter p, TradingAgentOptions options,
+        IReadOnlyDictionary<string, object?>? runtime)
     {
-        object? value = new TradingAgentOptions();
-        foreach (var part in p.Path.Split('.'))
+        if (p.RuntimeKey is { } key && runtime is not null && runtime.TryGetValue(key, out var raw)
+            && raw is not null && raw.ToString() is { Length: > 0 } set)
+            return (raw is bool b ? (b ? "true" : "false") : set, true);
+        return (Text(Read(options, p.Path)), false);
+    }
+
+    private static object? Read(object root, string path)
+    {
+        object? value = root;
+        foreach (var part in path.Split('.'))
         {
             var property = value?.GetType().GetProperty(part)
-                ?? throw new InvalidOperationException($"TradingAgentOptions has no '{p.Path}'.");
+                ?? throw new InvalidOperationException($"TradingAgentOptions has no '{path}'.");
             value = property.GetValue(value);
         }
-        return value switch
-        {
-            null => "(empty)",
-            string s when s.Length == 0 => "(empty)",
-            bool b => b ? "true" : "false",
-            IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
-            _ => value.ToString() ?? ""
-        };
+        return value;
     }
+
+    private static string Text(object? value) => value switch
+    {
+        null => "(empty)",
+        string s when s.Length == 0 => "(empty)",
+        bool b => b ? "true" : "false",
+        IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+        _ => value.ToString() ?? ""
+    };
 
     /// <summary>The generated document.</summary>
     public static string Markdown()

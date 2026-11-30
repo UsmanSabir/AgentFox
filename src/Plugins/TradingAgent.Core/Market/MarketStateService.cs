@@ -26,6 +26,9 @@ public interface IMarketPhase
 
     /// <summary>Raised on every phase change, with the previous reading and the new one.</summary>
     event Action<MarketPhaseReading, MarketPhaseReading>? Changed;
+
+    /// <summary>The last halt this process saw: when it began and, once over, when it ended. Memory only (a restart forgets).</summary>
+    (DateTime StartUtc, DateTime? EndUtc)? LastHalt => null;
 }
 
 /// <summary>The KSE-30's move, read for halt detection.</summary>
@@ -203,8 +206,18 @@ public sealed class MarketStateService : BackgroundService, IMarketPhase
         }
     }
 
+    private (DateTime StartUtc, DateTime? EndUtc)? _lastHalt;
+
+    /// <inheritdoc/>
+    public (DateTime StartUtc, DateTime? EndUtc)? LastHalt => _lastHalt;
+
     private async Task AnnounceAsync(MarketPhaseReading previous, MarketPhaseReading next, CancellationToken ct)
     {
+        // The last halt, for the Health tab (GAP 4): its start, and its end once anything else follows it.
+        if (next.Phase == MarketPhase.Halted && previous.Phase != MarketPhase.Halted) _lastHalt = (next.SinceUtc, null);
+        else if (previous.Phase == MarketPhase.Halted && next.Phase != MarketPhase.Halted && _lastHalt is { } h)
+            _lastHalt = (h.StartUtc, next.SinceUtc);
+
         var acting = Rollout == RuleRollout.On;
         var tag = acting ? "" : "[Shadow] ";
 
