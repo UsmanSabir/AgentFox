@@ -86,6 +86,13 @@ public sealed class AhlAnalyticsMarketState(AhlAnalyticsClient analytics) : IAna
 /// every transition goes to the decision log and the warning log, but no worker is gated and nobody is alerted, until
 /// the owner has reviewed several live sessions and switches it On (owner, 2026-11-28).
 /// </para>
+///
+/// <para>
+/// <b>An account with the protection features off reads nothing extra</b> (owner, 2026-11-30): no KSE-30 from PSX and
+/// no analytics state, every 15 seconds of every session, for a feature that account does not use. The broker's own
+/// market state, which the order socket already holds, still feeds the detector, so the phase stays meaningful at no
+/// cost, and the loop wakes once a minute instead of every <see cref="TradingAgentOptions.MarketStatePollSeconds"/>.
+/// </para>
 /// </summary>
 public sealed class MarketStateService : BackgroundService, IMarketPhase
 {
@@ -100,6 +107,7 @@ public sealed class MarketStateService : BackgroundService, IMarketPhase
     private readonly IServiceScopeFactory? _scopes;
     private readonly IUserNotifier? _notifier;
     private readonly TradingActivityLog? _activity;
+    private readonly ProtectionFeatures? _features;
     private readonly TimeProvider _time;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private MarketPhaseReading _current;
@@ -115,8 +123,10 @@ public sealed class MarketStateService : BackgroundService, IMarketPhase
         IServiceScopeFactory? scopes = null,
         IUserNotifier? notifier = null,
         TradingActivityLog? activity = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        ProtectionFeatures? features = null)
     {
+        _features = features;
         _calendar = calendar;
         _broker = broker;
         _index = index;
@@ -143,7 +153,7 @@ public sealed class MarketStateService : BackgroundService, IMarketPhase
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex) { _logger.LogWarning(ex, "[MarketState] Evaluation failed; the previous reading stands."); }
 
-            var seconds = open ? Math.Clamp(_options.Value.MarketStatePollSeconds, 5, 300) : 60;
+            var seconds = open && ProtectionFeatures.IsOn(_features) ? Math.Clamp(_options.Value.MarketStatePollSeconds, 5, 300) : 60;
             try { await Task.Delay(TimeSpan.FromSeconds(seconds), _time, stoppingToken); }
             catch (OperationCanceledException) { break; }
         }
@@ -169,8 +179,12 @@ public sealed class MarketStateService : BackgroundService, IMarketPhase
                 // OrderWindow takes, so the two can never disagree about what the broker said.
                 if (_broker.LastMarketStatus is { Length: > 0 } token)
                     broker = new(token, _broker.LastMarketStatusAtUtc ?? now);
-                analytics = await Read(() => _analytics?.ReadAsync(ct), new StateObservation(null, null), "analytics state");
-                index = await Read(() => _index?.ReadAsync(ct), new IndexMove(null, null), "KSE-30");
+                // Protection off: the broker's own reading only (see the class remarks).
+                if (ProtectionFeatures.IsOn(_features))
+                {
+                    analytics = await Read(() => _analytics?.ReadAsync(ct), new StateObservation(null, null), "analytics state");
+                    index = await Read(() => _index?.ReadAsync(ct), new IndexMove(null, null), "KSE-30");
+                }
             }
 
             var sessionOpenedUtc = status.SessionOpenPkt is { } opened
