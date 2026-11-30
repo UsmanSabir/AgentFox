@@ -1470,6 +1470,23 @@ public sealed class ProtectiveStopWorker
     }
 
     /// <summary>Every hold in force, for the coverage report.</summary>
+    /// <summary>
+    /// Stops whose order has TRIGGERED and rests unfilled (the stranded detector), with when that was first seen and when
+    /// the grace (<see cref="TradingAgentOptions.ProtectiveStopMissedGraceSeconds"/>) runs out and it counts as missed.
+    /// Memory only, as the detector's own state is; for the coverage display.
+    /// </summary>
+    public IReadOnlyDictionary<string, (DateTime SinceUtc, DateTime MissedAtUtc)> Stranded
+    {
+        get
+        {
+            var grace = TimeSpan.FromSeconds(Math.Max(0, _options.Value.ProtectiveStopMissedGraceSeconds));
+            return _strandedSince.ToDictionary(p => p.Key, p => (p.Value.SinceUtc, p.Value.SinceUtc + grace), StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>Whether a missed stop set to sell at market can actually be sold at market (the broker's setting).</summary>
+    public bool MarketOrdersAllowed => _brokerConfig?.Current.AllowMarketOrders == true;
+
     public IReadOnlyDictionary<string, ExternalCancelHold> ExternalHolds
     {
         get
