@@ -73,113 +73,16 @@ public sealed partial class TradingCoreEndpoints
         trading.MapPost("/proposals/{proposalId}/execute", async (
             string proposalId,
             HttpContext http,
-            ITradingRepository repository,
-            TradingAgent.Manager.TradingManager manager,
             ILogger<TradingCoreEndpoints> logger,
             CancellationToken ct) =>
         {
-            var proposal = await repository.GetProposalAsync(proposalId, ct);
-            if (proposal is null)
-                return Results.NotFound(new { error = "unknown_proposal", proposalId });
-
-            if (proposal.Status is "executed" or "rejected" or "expired")
-                return Results.Conflict(new
-                {
-                    error = "already_resolved",
-                    proposalId,
-                    status = proposal.Status,
-                    message = $"This proposal is already {proposal.Status}"
-                            + (proposal.StateReason is { } r ? $": {r}" : ".")
-                });
-
-            // Claim it before touching the broker. The compare-and-set is what stops a double click
-            // from submitting the same orders twice — whoever loses the race gets the conflict below
-            // rather than a second live order.
-            if (!await repository.TrySetProposalStateAsync(
-                    proposalId, proposal.Status, "executing", ct: ct))
-                return Results.Conflict(new
-                {
-                    error = "already_claimed",
-                    proposalId,
-                    message = "Another request is already executing this proposal."
-                });
-
-            var orders = ParseProposalOrders(proposal.Proposal);
-            if (orders.Count == 0)
-            {
-                await repository.TrySetProposalStateAsync(
-                    proposalId, "executing", "rejected",
-                    "The proposal contains no executable orders.", ct: ct);
-                return Results.BadRequest(new
-                {
-                    error = "no_orders",
-                    message = "The proposal contains no orders that could be executed."
-                });
-            }
-
-            try
-            {
-                // Straight through the deterministic manager: policy, calendar, risk engine, kill
-                // switch, idempotency and audit all still apply. This endpoint adds no execution path,
-                // it only supplies the orders a human approved.
-                // Each order as its own group: they are independent, so one failing must not skip the
-                // rest (grouping means "stop at the first failure", which is for a buy→sell pair).
-                var groups = orders.Select(o => (IReadOnlyList<TradingSignal>)[o]).ToList();
-
-                // A protective stop holding the shares would size an approved SELL to nothing (the broker sizes every
-                // sell against custody minus resting sells). Stand it down first, as an armed take-profit does; it is
-                // re-placed over what remains (plan step 10, found when exit rules began proposing sales).
-                var releaser = http.RequestServices.GetService<IProtectiveStopReleaser>();
-                var released = false;
-                if (releaser is not null)
-                    foreach (var sell in orders.Where(o => o.Action == "SELL" && o.Quantity is > 0))
-                        released |= (await releaser.ReleaseForSellAsync(sell.Symbol, sell.Quantity!.Value, ct)).Released;
-
-                // The person clicking "execute" on these exact orders IS an approval. Until 2026-11-28 this passed only
-                // Attendant, which ApprovalRequired refuses, so no proposal could ever execute in the mode new accounts
-                // start in. In ApprovalRequired it now gets the same single-use intent the host's approval prompt mints;
-                // in every other mode nothing changes.
-                var actor = http.User.Identity?.Name ?? "trading-dashboard";
-                var approvalRequired = http.RequestServices.GetRequiredService<TradingPolicyProvider>().Current()
-                    .ExecutionMode.Trim().Equals("ApprovalRequired", StringComparison.OrdinalIgnoreCase);
-                var authorization = approvalRequired
-                    ? http.RequestServices.GetRequiredService<ApprovalGate>()
-                        .AuthorizeAttended(groups, $"proposal:{proposalId}", actor)
-                    : ExecutionAuthorization.Attendant(actor);
-
-                var result = await manager.ExecuteGroupsAsync(groups, $"proposal:{proposalId}", authorization, ct);
-                if (released && !result.Executed) releaser!.RestoreSoon();
-
-                await repository.TrySetProposalStateAsync(
-                    proposalId, "executing",
-                    result.Executed ? "executed" : "proposed",
-                    result.Executed ? null : $"Execution refused: {result.Reason}",
-                    string.IsNullOrWhiteSpace(result.ExecutionId) ? null : result.ExecutionId, ct);
-
-                logger.LogInformation(
-                    "[Trading] Proposal {ProposalId} execution {Outcome} (execution {ExecutionId}).",
-                    proposalId, result.Executed ? "accepted" : "refused", result.ExecutionId);
-
-                return Results.Ok(new
-                {
-                    proposalId,
-                    // Refused returns to 'proposed' deliberately: the reason is usually transient
-                    // (market closed, reconciliation stale, approval required), so the proposal stays
-                    // actionable rather than being burned by a failed attempt.
-                    status = result.Executed ? "executed" : "proposed",
-                    accepted = result.Executed,
-                    isReplay = result.IsReplay,
-                    executionId = result.ExecutionId,
-                    reason = result.Reason
-                });
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                await repository.TrySetProposalStateAsync(
-                    proposalId, "executing", "proposed", $"Execution failed: {ex.Message}", ct: ct);
-                logger.LogError(ex, "[Trading] Proposal {ProposalId} execution failed.", proposalId);
-                return Results.Problem(title: "execution_failed", detail: ex.Message, statusCode: 502);
-            }
+            // The whole execution lives in ExecuteProposalAsync, so the Breeze app's stop asks (premium) execute a
+            // proposal exactly as this route does rather than through a copy of it.
+            var outcome = await ExecuteProposalAsync(http.RequestServices, proposalId,
+                http.User.Identity?.Name ?? "trading-dashboard", logger, ct);
+            return outcome.HttpStatus == StatusCodes.Status502BadGateway
+                ? Results.Problem(title: "execution_failed", detail: outcome.Message, statusCode: 502)
+                : Results.Json(outcome.Body, statusCode: outcome.HttpStatus);
         }).RequireAuthorization("TradingTrader");
 
         trading.MapPost("/proposals/{proposalId}/reject", async (
@@ -217,6 +120,134 @@ public sealed partial class TradingCoreEndpoints
     /// before an order reaches the broker.
     /// </para>
     /// </summary>
+    /// <summary>
+    /// What executing one proposal came to: the HTTP answer the execute route gives (<see cref="HttpStatus"/>, <see cref="Body"/>)
+    /// and the same facts typed for another caller (the Breeze app's stop asks, premium).
+    /// </summary>
+    /// <param name="Code">The refusal's code (<c>unknown_proposal</c>, <c>already_resolved</c>, <c>already_claimed</c>,
+    /// <c>no_orders</c>, <c>execution_failed</c>), or null when the proposal reached the execution boundary.</param>
+    /// <param name="Status">The proposal's state afterwards: <c>executed</c>, back to <c>proposed</c> after a refusal, or the
+    /// terminal state that refused it.</param>
+    public sealed record ProposalExecutionOutcome(int HttpStatus, object Body, string? Code, string Status, bool Accepted,
+        string Message, string? ExecutionId = null, bool IsReplay = false);
+
+    /// <summary>
+    /// Executes one proposal a person approved, through the deterministic manager (policy, calendar, risk engine, kill switch,
+    /// idempotency and audit all apply). The body of <c>POST /proposals/{id}/execute</c>, moved here unchanged so a second
+    /// caller cannot drift from it. <paramref name="actor"/> is the person who approved.
+    /// </summary>
+    public static async Task<ProposalExecutionOutcome> ExecuteProposalAsync(IServiceProvider services, string proposalId,
+        string actor, ILogger logger, CancellationToken ct)
+    {
+        var repository = services.GetRequiredService<ITradingRepository>();
+        var manager = services.GetRequiredService<TradingAgent.Manager.TradingManager>();
+        static ProposalExecutionOutcome Refused(int status, string code, string state, string message, object body) =>
+            new(status, body, code, state, false, message);
+
+        var proposal = await repository.GetProposalAsync(proposalId, ct);
+        if (proposal is null)
+            return Refused(404, "unknown_proposal", "unknown", "No proposal has that id.", new { error = "unknown_proposal", proposalId });
+
+        if (proposal.Status is "executed" or "rejected" or "expired")
+        {
+            var message = $"This proposal is already {proposal.Status}" + (proposal.StateReason is { } r ? $": {r}" : ".");
+            return Refused(409, "already_resolved", proposal.Status, message,
+                new { error = "already_resolved", proposalId, status = proposal.Status, message });
+        }
+
+        // A proposal with its own deadline (a stop set to Ask me) is not executable past it, whatever the queue's
+        // 24-hour TTL says: the owner was asked about THAT moment's price.
+        if (TradingAgent.Watchlist.ProtectiveStopTriggerHandler.DeadlineOf(proposal.Proposal) is { } deadline
+            && DateTime.UtcNow > deadline)
+        {
+            await repository.TrySetProposalStateAsync(proposalId, proposal.Status, "expired",
+                "Not approved before its deadline.", ct: ct);
+            var message = $"This proposal lapsed at {TradingAgent.Market.PsxTime.Now(deadline):HH:mm} PKT; nothing was sold.";
+            return Refused(409, "already_resolved", "expired", message,
+                new { error = "already_resolved", proposalId, status = "expired", message });
+        }
+
+        // Claim it before touching the broker. The compare-and-set is what stops a double click
+        // from submitting the same orders twice — whoever loses the race gets the conflict below
+        // rather than a second live order.
+        if (!await repository.TrySetProposalStateAsync(proposalId, proposal.Status, "executing", ct: ct))
+            return Refused(409, "already_claimed", "executing", "Another request is already executing this proposal.",
+                new { error = "already_claimed", proposalId, message = "Another request is already executing this proposal." });
+
+        var orders = ParseProposalOrders(proposal.Proposal);
+        if (orders.Count == 0)
+        {
+            await repository.TrySetProposalStateAsync(proposalId, "executing", "rejected",
+                "The proposal contains no executable orders.", ct: ct);
+            return Refused(400, "no_orders", "rejected", "The proposal contains no orders that could be executed.",
+                new { error = "no_orders", message = "The proposal contains no orders that could be executed." });
+        }
+
+        try
+        {
+            // Straight through the deterministic manager: policy, calendar, risk engine, kill
+            // switch, idempotency and audit all still apply. This adds no execution path,
+            // it only supplies the orders a human approved.
+            // Each order as its own group: they are independent, so one failing must not skip the
+            // rest (grouping means "stop at the first failure", which is for a buy→sell pair).
+            var groups = orders.Select(o => (IReadOnlyList<TradingSignal>)[o]).ToList();
+
+            // A protective stop holding the shares would size an approved SELL to nothing (the broker sizes every
+            // sell against custody minus resting sells). Stand it down first, as an armed take-profit does; it is
+            // re-placed over what remains (plan step 10, found when exit rules began proposing sales).
+            var releaser = services.GetService<IProtectiveStopReleaser>();
+            var released = false;
+            if (releaser is not null)
+                foreach (var sell in orders.Where(o => o.Action == "SELL" && o.Quantity is > 0))
+                    released |= (await releaser.ReleaseForSellAsync(sell.Symbol, sell.Quantity!.Value, ct)).Released;
+
+            // The person approving these exact orders IS an approval. Until 2026-11-28 this passed only
+            // Attendant, which ApprovalRequired refuses, so no proposal could ever execute in the mode new accounts
+            // start in. In ApprovalRequired it now gets the same single-use intent the host's approval prompt mints;
+            // in every other mode nothing changes.
+            var approvalRequired = services.GetRequiredService<TradingPolicyProvider>().Current()
+                .ExecutionMode.Trim().Equals("ApprovalRequired", StringComparison.OrdinalIgnoreCase);
+            var authorization = approvalRequired
+                ? services.GetRequiredService<ApprovalGate>().AuthorizeAttended(groups, $"proposal:{proposalId}", actor)
+                : ExecutionAuthorization.Attendant(actor);
+
+            var result = await manager.ExecuteGroupsAsync(groups, $"proposal:{proposalId}", authorization, ct);
+            if (released && !result.Executed) releaser!.RestoreSoon();
+
+            await repository.TrySetProposalStateAsync(
+                proposalId, "executing",
+                result.Executed ? "executed" : "proposed",
+                result.Executed ? null : $"Execution refused: {result.Reason}",
+                string.IsNullOrWhiteSpace(result.ExecutionId) ? null : result.ExecutionId, ct);
+
+            logger.LogInformation(
+                "[Trading] Proposal {ProposalId} execution {Outcome} (execution {ExecutionId}).",
+                proposalId, result.Executed ? "accepted" : "refused", result.ExecutionId);
+
+            // Refused returns to 'proposed' deliberately: the reason is usually transient
+            // (market closed, reconciliation stale, approval required), so the proposal stays
+            // actionable rather than being burned by a failed attempt.
+            var status = result.Executed ? "executed" : "proposed";
+            return new ProposalExecutionOutcome(200, new
+            {
+                proposalId,
+                status,
+                accepted = result.Executed,
+                isReplay = result.IsReplay,
+                executionId = result.ExecutionId,
+                reason = result.Reason
+            }, null, status, result.Executed, result.Reason, result.ExecutionId, result.IsReplay);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await repository.TrySetProposalStateAsync(
+                proposalId, "executing", "proposed", $"Execution failed: {ex.Message}", ct: ct);
+            logger.LogError(ex, "[Trading] Proposal {ProposalId} execution failed.", proposalId);
+            return new ProposalExecutionOutcome(502, new { title = "execution_failed", detail = ex.Message },
+                "execution_failed", "proposed", false, ex.Message);
+        }
+    }
+
     private static List<TradingSignal> ParseProposalOrders(JsonElement proposal)
     {
         var orders = new List<TradingSignal>();

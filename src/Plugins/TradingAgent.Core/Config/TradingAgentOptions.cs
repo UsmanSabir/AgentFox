@@ -72,15 +72,175 @@ public class TradingAgentOptions
 
     /// <summary>
     /// Minutes between protective-stop passes — confirming entry fills and re-placing native stops
-    /// (only while the market is open, and only while a stop is open). Default 3, clamped to 1..60.
+    /// (only while the market is open, and only while a stop is open). Default 1, clamped to 1..60.
     ///
     /// <para>
-    /// Each pass reads holdings and the outstanding book, both of which drive the real browser and
-    /// serialise against order submission, so this is deliberately slower than the monitor's cadence.
-    /// Lowering it makes fills confirm sooner at the cost of delaying orders behind page scrapes.
+    /// Each pass reads holdings and the outstanding book. On the browser-driven adapter those reads drive the
+    /// real browser and serialise against order submission, so a slower cadence there trades confirmation
+    /// speed for fewer page scrapes.
+    /// </para>
+    ///
+    /// <para>
+    /// Three minutes (owner, 2026-11-29: kept at three rather than the one minute tried on 2026-11-28). The pass is
+    /// also what notices a stop that left the book mid-session — a halt cancels every resting order — but a cancel
+    /// or rejection event already asks for a pass at once (premium OrderEventRouter), so the timer is the fallback.
+    /// One pass is one account snapshot (five broker reads on TradeCast); it reads nothing at all when no stop is
+    /// open, or outside a session.
     /// </para>
     /// </summary>
     public int ProtectiveStopPollMinutes { get; set; } = 3;
+
+    /// <summary>
+    /// Seconds after a placement during which a stop's order counts as covering even though the book does not
+    /// list it yet — the book lags the activity log. Default 60.
+    /// </summary>
+    public int ProtectiveStopPropagationSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// Whether a stop's coverage is read from the book order by order (and a stop whose order left the book
+    /// mid-session — a halt, a cancel at the broker's own app — is re-placed the same session), or from the ledger's
+    /// "placed today" as before. <see cref="RuleRollout.Shadow"/> by default: the old rule acts, the new one is
+    /// evaluated beside it and every disagreement is logged, until the owner has reviewed several live sessions and
+    /// switches it On (owner, 2026-11-28). See <see cref="RuleRollout"/>.
+    /// </summary>
+    public RuleRollout ProtectiveStopLiveCoverage { get; set; } = RuleRollout.Shadow;
+
+    /// <summary>
+    /// Whether a detected market-wide halt gates the order-sending workers: nothing is attempted while halted (so no
+    /// refusal backoff is spent), stops are re-placed on the reopen where the price is still above them, and local
+    /// backstops wait <see cref="ReopenBackstopHoldMinutes"/> unless the price is below the catastrophic level.
+    /// <see cref="RuleRollout.Shadow"/> by default: halts are detected and logged, nothing is gated, nobody is
+    /// alerted, until the owner has reviewed several live sessions (owner, 2026-11-28).
+    /// </summary>
+    public RuleRollout MarketHaltHandling { get; set; } = RuleRollout.Shadow;
+
+    /// <summary>The index whose move starts a halt. PSX halts on the KSE-30 (owner, 2026-11-28). Default KSE30.</summary>
+    public string HaltIndexSymbol { get; set; } = "KSE30";
+
+    /// <summary>The move from yesterday's close, in percent either way, that starts a halt. Default 5.</summary>
+    public decimal HaltIndexMovePercent { get; set; } = 5m;
+
+    /// <summary>
+    /// Minutes a halt may go unconfirmed-ended before the phase becomes Unknown and the workers act normally, with an
+    /// alert. Default 90 (PSX resumes after about an hour, owner 2026-11-28).
+    /// </summary>
+    public int HaltMaxMinutes { get; set; } = 90;
+
+    /// <summary>
+    /// Minutes after a reopen during which local backstops hold fire unless the price is below the catastrophic
+    /// level, and native stops already breached are not re-armed (owner Q2a). Default 10.
+    /// </summary>
+    public int ReopenBackstopHoldMinutes { get; set; } = 10;
+
+    /// <summary>
+    /// How far below a stop's trigger its catastrophic level sits, in percent: the price at which the reopen hold no
+    /// longer applies. Default 5 — the owner's "trigger × 0.95" (2026-11-28). Per position once position plans exist.
+    /// </summary>
+    public decimal ProtectiveStopCatastrophicPercent { get; set; } = 5m;
+
+    /// <summary>
+    /// How far below its trigger a protective stop's limit sits, in percent, when a position plan does not say. Default
+    /// 1 — the 0.99 that was hard-coded before. Read by the stop-raising rules in step 10.
+    /// </summary>
+    public decimal StopLimitOffsetPct { get; set; } = 1m;
+
+    /// <summary>
+    /// What a position plan's exit rules (closing price, gap, time stop, relative strength) do when they fire: Off,
+    /// Propose (a trade proposal a person approves) or Act (an armed SELL). Propose by default for every account (owner,
+    /// 2026-11-28); the Settings value <c>exitRulesAction</c> opts a user in to Act.
+    /// </summary>
+    public TradingAgent.Watchlist.ExitRuleAction ExitRulesAction { get; set; } = TradingAgent.Watchlist.ExitRuleAction.Propose;
+
+    /// <summary>
+    /// The protection work users see — its UI, alerts and proposals (<see cref="ProtectionFeatures"/>). Off by default
+    /// (owner, 2026-11-29): switched on per account (Settings <c>protectionFeatures</c>) to evaluate on one hosted
+    /// account before anyone else gets it. The order-pipeline safety fixes are not behind it.
+    /// </summary>
+    public bool ProtectionFeaturesEnabled { get; set; }
+
+    /// <summary>
+    /// What happens to a protective stop on its stock's ex-date (dividend, bonus): Off, Propose (an alert with the
+    /// adjusted levels, applied when the owner confirms) or Act (the stop is moved, recorded as authorised by the
+    /// corporate action). Propose by default for every account (owner, 2026-11-28). Rights issues are only flagged.
+    /// </summary>
+    public TradingAgent.Watchlist.ExitRuleAction CorporateActionStops { get; set; } = TradingAgent.Watchlist.ExitRuleAction.Propose;
+
+    /// <summary>
+    /// Re-queue a stranded stop as a sell AT the lower circuit when its stock locks there (position plans opt in per
+    /// stock). OFF until the broker confirms such a sell is accepted and queued during a lock (owner, 2026-11-28); while
+    /// off, an opted-in plan only writes what it would have done to the decision log.
+    /// </summary>
+    public bool LowerLockQueueEnabled { get; set; }
+
+    /// <summary>Seconds between market-state evaluations inside a session. Default 15.</summary>
+    public int MarketStatePollSeconds { get; set; } = 15;
+
+    /// <summary>
+    /// The day's mark-to-market loss, as a percent of the start-of-day value, at which new BUYS are switched off until
+    /// the next session (DailyLossGuard). Stops and sells keep working. Default 3 (owner, 2026-11-28); 0 = off. The
+    /// Settings value <c>dailyLossLimitPct</c> overrides it.
+    /// </summary>
+    public decimal DailyLossLimitPct { get; set; } = 3m;
+
+    /// <summary>The same in PKR; whichever limit is reached first trips. Default 0 = off.</summary>
+    public decimal DailyLossLimitPkr { get; set; }
+
+    /// <summary>The dead-man's heartbeat to the fleet watchdog (plan step 7). Off unless a URL is set.</summary>
+    public WatchdogOptions Watchdog { get; set; } = new();
+
+    /// <summary>What a TRADE position's rules use (plan step 11; owner values 2026-11-28). Proposals and alerts only.</summary>
+    public TradeModeOptions TradeMode { get; set; } = new();
+
+    /// <summary>What an INVESTMENT position's rules use (plan step 11; owner values 2026-11-28). Proposals and alerts only.</summary>
+    public InvestmentModeOptions InvestmentMode { get; set; } = new();
+
+    /// <summary>The stop proposed for a holding with no stop when its mode's own rule gives no level below the price.</summary>
+    public StopFallbackOptions StopFallback { get; set; } = new();
+
+    /// <summary>Proposals and alerts ahead of macro events and results (plan step 11).</summary>
+    public PreEventOptions PreEvent { get; set; } = new();
+
+    /// <summary>
+    /// Seconds between the first snapshot that misses a stop's order with no recorded reason (no cancel, no trade)
+    /// and the later one that may conclude it is gone and re-place it. An order the activity log records as
+    /// cancelled needs no wait. Default 60.
+    /// </summary>
+    public int ProtectiveStopAbsenceConfirmSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// Minutes between repeat alerts while a protective stop the broker refused is still not placed. The first
+    /// refusal alerts at once. Default 15. 0 means alert once per session, the behaviour before 2026-11-28.
+    /// </summary>
+    public int ProtectiveStopRealertMinutes { get; set; } = 15;
+
+    /// <summary>
+    /// What a protective stop does at its trigger, agent-wide (<see cref="ProtectiveStopAction"/>, owner 2026-11-30).
+    /// Place (the default) rests it at the broker. Alert and Ask place nothing at the broker and watch the price here:
+    /// Alert tells the owner, Ask files a sell proposal. Only with <see cref="ProtectionFeaturesEnabled"/>; Settings
+    /// <c>protectiveStopAction</c> overrides it without a restart. A stop already resting at the broker when this is
+    /// changed rests until it is cancelled or the session ends.
+    /// </summary>
+    public ProtectiveStopAction ProtectiveStopAction { get; set; } = ProtectiveStopAction.Place;
+
+    /// <summary>
+    /// With <see cref="ProtectiveStopAction"/> Ask: how long the sell proposal waits for approval before it lapses with
+    /// nothing sold. Default 15 minutes (owner, 2026-11-30).
+    /// </summary>
+    public int ProtectiveStopAskMinutes { get; set; } = 15;
+
+    /// <summary>
+    /// Minutes a protective stop is kept off the book after its order was cancelled outside Stockji — one order, during
+    /// the sitting, not in a halt, the Friday break or a burst (TradingAgent.Watchlist.ExternalCancels) — so the owner
+    /// can sell by hand without the stop coming straight back and the broker refusing the sale. Then it is put back
+    /// over whatever is still held. Default 15 (owner, 2026-11-29). Acts only with live coverage On.
+    /// </summary>
+    public int ExternalCancelHoldMinutes { get; set; } = 15;
+
+    /// <summary>
+    /// Stop orders leaving the book within this many seconds of one another are the venue clearing them (a halt), not
+    /// the owner cancelling one: never held. Default 60.
+    /// </summary>
+    public int ExternalCancelBurstSeconds { get; set; } = 60;
 
     /// <summary>How often active good-until-expiry order intents reconcile their DAY orders.</summary>
     public int PersistentOrderPollSeconds { get; set; } = 60;
@@ -255,8 +415,14 @@ public class TradingAgentOptions
     /// than documenting it, and errs the safe way: retention takes longer to bite, never that data
     /// goes missing.
     /// </para>
+    ///
+    /// <para>
+    /// 400 since 2026-11-28 (was 14; owner's R6: a full audit log of at least a year). The ledger and its order events are
+    /// the durable record of every request, its reason and the broker's answer; they grow with trading, not with time,
+    /// so a year of them is small. The protective-stop order rows and the shadow decision log follow this retention.
+    /// </para>
     /// </summary>
-    public int LedgerRetentionDays { get; set; } = 14;
+    public int LedgerRetentionDays { get; set; } = 400;
 
     /// <summary>
     /// Days to keep reconciliation snapshots. 0 disables the sweep.
@@ -264,10 +430,11 @@ public class TradingAgentOptions
     /// <para>
     /// The only table here that grows independently of trading: one row per
     /// <see cref="ReconciliationIntervalSeconds"/>, so 1,440 a day at the default, of which only
-    /// the newest is ever read.
+    /// the newest is ever read. 30 since 2026-11-28 (was 14), so a month of "what did the broker show" survives an
+    /// audit of a disputed day; it is the one table where a longer window costs real space.
     /// </para>
     /// </summary>
-    public int ReconciliationRetentionDays { get; set; } = 14;
+    public int ReconciliationRetentionDays { get; set; } = 30;
 
     /// <summary>
     /// Days to keep armed orders that have reached a terminal state — fired, cancelled, expired or
@@ -732,4 +899,126 @@ public sealed class MarketSessionOverride
     public string Date { get; set; } = "";
     public bool Closed { get; set; }
     public List<string> Sessions { get; set; } = [];
+}
+
+/// <summary>
+/// Where this agent sends its heartbeat (<see cref="TradingAgent.Observability.TradingHeartbeatSender"/>), and what it
+/// calls itself there. Hosted agents get these from provisioning; a self-hosted agent leaves them empty and sends nothing.
+/// </summary>
+public sealed class WatchdogOptions
+{
+    /// <summary>The watchdog's heartbeat endpoint. Empty = heartbeats off (the default).</summary>
+    public string? HeartbeatUrl { get; set; }
+
+    /// <summary>Sent as a bearer token, so the watchdog can tell one tenant's heartbeat from a forged one.</summary>
+    public string? Token { get; set; }
+
+    /// <summary>The tenant name the watchdog files this agent under.</summary>
+    public string? Tenant { get; set; }
+
+    /// <summary>Seconds between heartbeats inside a session. Default 60; the watchdog alerts after two minutes of silence.</summary>
+    public int IntervalSeconds { get; set; } = 60;
+
+    /// <summary>Seconds without any price from any source, inside a session, before the feed counts as silent. Default 120.</summary>
+    public int FeedSilentSeconds { get; set; } = 120;
+}
+
+/// <summary>
+/// TRADE positions (plan step 11; owner, 2026-11-28): an agent strategy's own positions. Every value feeds a proposal or
+/// an alert; none places, moves or cancels an order by itself.
+/// </summary>
+public sealed class TradeModeOptions
+{
+    /// <summary>Initial stop, in ATR14 below the entry, proposed when a TRADE position has no stop. Default 2.</summary>
+    public decimal InitialStopAtrMultiple { get; set; } = 2m;
+
+    /// <summary>Once the highest settled close reaches entry + this many R, the stop is proposed at the entry. Default 1.5.</summary>
+    public decimal BreakEvenAtR { get; set; } = 1.5m;
+
+    /// <summary>Trail, in ATR14 below the highest settled close (closes, not intraday highs). Default 2.5.</summary>
+    public decimal TrailAtrMultiple { get; set; } = 2.5m;
+
+    /// <summary>
+    /// Time stop for TRADE positions: no settled close at +1R within this many weeks → flagged. Default 6 (owner,
+    /// 2026-11-28); a plan's own <c>TimeStopWeeks</c> wins. Empty = off for TRADE positions without one.
+    /// </summary>
+    public int? TimeStopWeeks { get; set; } = 6;
+
+    /// <summary>Relative-strength exit against the KSE-100 for TRADE positions. Default on (owner).</summary>
+    public bool RelativeStrengthExit { get; set; } = true;
+
+    /// <summary>Volume-climax exit for TRADE positions. Default on (owner).</summary>
+    public bool VolumeClimax { get; set; } = true;
+
+    /// <summary>The settled session's fall, percent from the previous close, beyond which a climax can fire. Default 3.</summary>
+    public decimal VolumeClimaxDropPct { get; set; } = 3m;
+
+    /// <summary>The session's volume, as a multiple of the 20-session average before it, beyond which a climax can fire. Default 2.</summary>
+    public decimal VolumeClimaxAdvMultiple { get; set; } = 2m;
+
+    /// <summary>The share of the position a climax proposes selling, percent. Default 50.</summary>
+    public decimal VolumeClimaxExitPct { get; set; } = 50m;
+}
+
+/// <summary>
+/// INVESTMENT positions (plan step 11; owner, 2026-11-28): manual buys and existing holdings. No time stop, no
+/// relative-strength exit, no ATR trail; other rule firings arrive as thesis-break alerts.
+/// </summary>
+public sealed class InvestmentModeOptions
+{
+    /// <summary>The catastrophic stop, percent below the highest completed weekly close since the position opened. Default 15.</summary>
+    public decimal CatastrophicBelowHighestWeeklyClosePct { get; set; } = 15m;
+
+    /// <summary>A completed weekly close below this many weeks' average proposes an exit. Default 40.</summary>
+    public int WeeklyAverageWeeks { get; set; } = 40;
+}
+
+/// <summary>
+/// The fallback stop (owner, 2026-11-29). A holding with no stop whose mode's rule lands at or above the price — an
+/// INVESTMENT holding already more than 15% below its one-year weekly high, a TRADE one already below entry − 2 × ATR —
+/// still gets a proposed level: <see cref="BuyRateAtrMultiple"/> × ATR below the broker's average buy rate when that is at
+/// least <see cref="MinAtrBelowClose"/> × ATR under the last close, else <see cref="BelowClosePct"/>% below the close.
+/// So does one whose mode's first stop lands within <see cref="MinAtrBelowPrice"/> × ATR of the price (2026-11-30).
+/// </summary>
+public sealed class StopFallbackOptions
+{
+    /// <summary>ATR multiples below the average buy rate. Default 2.</summary>
+    public decimal BuyRateAtrMultiple { get; set; } = 2m;
+
+    /// <summary>The buy-rate level is used only this many ATRs or more under the last close; closer, an ordinary day's
+    /// move would trigger it. Default 1.</summary>
+    public decimal MinAtrBelowClose { get; set; } = 1m;
+
+    /// <summary>The last resort, percent below the last settled close (an INVESTMENT holding: below the lower of the buy
+    /// rate and the close). Default 15.</summary>
+    public decimal BelowClosePct { get; set; } = 15m;
+
+    /// <summary>
+    /// A first stop the mode proposes for a stopless holding must sit at least this many ATRs under the price (the lower
+    /// of the last close and the buy rate); closer, the fallback is proposed instead (owner, 2026-11-30). Default 2. 0 = off.
+    /// </summary>
+    public decimal MinAtrBelowPrice { get; set; } = 2m;
+}
+
+/// <summary>Ahead of an SBP monetary policy statement, the budget, an IMF review or a held company's results.</summary>
+public sealed class PreEventOptions
+{
+    /// <summary>How many trading days before the event to act. Default 2 (owner). 0 = off.</summary>
+    public int TradingDaysBefore { get; set; } = 2;
+
+    /// <summary>For a TRADE position: the share proposed for sale ahead of the event, percent. Default 25 (owner).</summary>
+    public decimal TradeTrimPct { get; set; } = 25m;
+
+    /// <summary>
+    /// For a TRADE position: the tightened stop proposed ahead of the event, in ATR14 below the last close (never below
+    /// the current stop). Default 1 (owner, 2026-11-28). Empty = the alert asks for the stop to be tightened and proposes
+    /// no number.
+    /// </summary>
+    public decimal? TradeTightenStopAtrMultiple { get; set; } = 1m;
+
+    /// <summary>The macro calendar (SBP MPS, budget, IMF review), relative to the workspace. Missing = no macro events.</summary>
+    public string MacroEventsPath { get; set; } = "trading/macro-events.yaml";
+
+    /// <summary>Include held companies' results dates (board meetings from the analytics feed). Default on.</summary>
+    public bool IncludeResults { get; set; } = true;
 }

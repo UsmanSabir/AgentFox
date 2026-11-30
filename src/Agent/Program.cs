@@ -711,7 +711,7 @@ class Program
             // generically, so a plugin adds a page without any host-side route, type, or npm change.
             apiGroup.MapGet("/plugin-ui", (HttpContext http) => Results.Ok(
                 pluginUiPages
-                    .Where(p => http.User.IsInRole(p.RequiredRole))
+                    .Where(p => http.User.IsInRole(p.RequiredRole) && p.IsListed(http.RequestServices))
                     .Select(p => new
                     {
                         slug        = p.Slug,

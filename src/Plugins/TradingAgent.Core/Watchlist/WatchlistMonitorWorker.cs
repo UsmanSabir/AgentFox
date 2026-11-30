@@ -116,9 +116,15 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         IArmedOrderConditionEvaluator? conditions = null,
         MonitorTechnicalReadings? technicals = null,
         IArmedOrderFireCheck? fireCheck = null,
+        TradingAgent.Market.IMarketPhase? marketPhase = null,
         TradingAgent.Reconciliation.TradingReconciliationState? reconciliation = null,
-        TradingPolicyProvider? policy = null)
+        TradingPolicyProvider? policy = null,
+        ProtectiveStopActionSetting? stopAction = null,
+        ProtectiveStopTriggerHandler? stopTriggers = null)
     {
+        _stopAction = stopAction;
+        _stopTriggers = stopTriggers;
+        _marketPhase = marketPhase;
         _reconciliation = reconciliation;
         _policy = policy;
         _recentPrices = recentPrices ?? new RecentPriceWindow();
@@ -552,6 +558,9 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         bool rulesOnly = false,
         IReadOnlySet<string>? watched = null)
     {
+        // Stop sales the owner was asked about and did not approve in time lapse here, on the monitor's own passes.
+        if (_stopTriggers is not null) await _stopTriggers.SweepAsync(DateTime.UtcNow, ct);
+
         IReadOnlyList<ArmedOrder> armed;
         try
         {
@@ -654,6 +663,11 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
                 continue;
             }
 
+            // A halt, or the minutes just after one (plan step 5). Nothing fires into a halted venue; after the
+            // reopen a local backstop waits out the settling minutes unless the price is below its catastrophic
+            // level (owner, 2026-11-28). Shadow records what would have been held and fires as before.
+            if (await HaltHoldAsync(order, price, ct)) continue;
+
             // Reconcile first, act second (plan step 6): nothing fires before this process has read the account once.
             // A restart mid-session otherwise judged armed orders against a position nobody had looked at yet.
             // Live modes only: a Paper or Shadow order never reaches the broker (ReadinessApplies). Without the
@@ -684,6 +698,14 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
                 _activity?.Info("Armed", $"{order.Symbol}: local backstop stood down", standDown, symbol: order.Symbol);
                 continue;
             }
+
+            // Protective stops set to Alert or Ask (ProtectiveStopAction): the backstop is the only watcher, and at its
+            // trigger it tells the owner, or asks, instead of selling. After the stand-down check, so a stop still
+            // resting at the broker from before the change keeps the backstop quiet, as it always did.
+            if (order.ProtectiveStopId is not null && _stopTriggers is not null
+                && ProtectiveStopActionSetting.Of(_stopAction) is not ProtectiveStopAction.Place and var stopAction
+                && await _stopTriggers.HandleAsync(order, price, stopAction, DateTime.UtcNow, ct))
+                continue;
 
             // An order that was refused waits before it is tried again — a SELL with no free shares, a
             // BUY or SELL a gate or the broker said no to. Placed BEFORE the claim, so a held order
@@ -1464,9 +1486,85 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         return release.Released ? release.Reason : null;
     }
 
+    private readonly TradingAgent.Market.IMarketPhase? _marketPhase;
     private readonly TradingAgent.Reconciliation.TradingReconciliationState? _reconciliation;
     private readonly TradingPolicyProvider? _policy;
+    private readonly ProtectiveStopActionSetting? _stopAction;
+    private readonly ProtectiveStopTriggerHandler? _stopTriggers;
     private bool _notReadyReported;
+
+    /// <summary>
+    /// Why this armed order must not fire in this market phase, or null. Halted holds everything. Just after a reopen
+    /// only a protective stop's local backstop holds, and only while the price is not below its catastrophic level
+    /// (trigger × (1 − <paramref name="catastrophicPercent"/> / 100)) — an unknown price holds, since it cannot be
+    /// shown to be below. Pure, for tests.
+    /// </summary>
+    internal static string? HaltHoldReason(
+        TradingAgent.Market.MarketPhaseReading phase, ArmedOrder order, decimal? price,
+        decimal catastrophicPercent, int holdMinutes, PositionPlan? plan = null) => phase.Phase switch
+    {
+        TradingAgent.Market.MarketPhase.Halted =>
+            $"The market is halted ({phase.Reason}); nothing fires until it reopens.",
+        TradingAgent.Market.MarketPhase.ReopenSettling when order.ProtectiveStopId is not null
+            && !(price is { } p && order.TriggerPrice is { } trigger
+                 && p < PositionPlans.CatastrophicFor(trigger, plan, catastrophicPercent)) =>
+            $"The market reopened at {phase.SinceUtc:HH:mm} UTC; this local backstop waits {holdMinutes} minutes unless "
+            + "the price falls below its catastrophic level.",
+        _ => null
+    };
+
+    /// <summary>Orders already reported held for a given halt or reopen, so a long one is written once per order.</summary>
+    private readonly HashSet<string> _haltHoldReported = [];
+
+    /// <summary>
+    /// True when this armed order must not fire because of a halt: anything while the market is halted, and a local
+    /// backstop during the settling minutes after the reopen unless the price is below its catastrophic level
+    /// (trigger × (1 − <c>ProtectiveStopCatastrophicPercent</c>)). Acts only with halt handling On; in Shadow it writes
+    /// what it would have held to the decision log, once per order per halt, and returns false.
+    /// </summary>
+    internal async Task<bool> HaltHoldAsync(ArmedOrder order, decimal? price, CancellationToken ct)
+    {
+        if (_marketPhase?.Current is not { } phase) return false;
+
+        // The position's own catastrophic level (step 9), read only in the rare case it can matter.
+        PositionPlan? plan = null;
+        if (phase.Phase == TradingAgent.Market.MarketPhase.ReopenSettling && order.ProtectiveStopId is not null
+            && _repository is TradingAgent.Persistence.IPositionPlanStore plans)
+        {
+            try { plan = await plans.GetPositionPlanAsync(order.Symbol, ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "[ArmedOrders] The position plan for {Symbol} could not be read.", order.Symbol);
+            }
+        }
+        var why = HaltHoldReason(phase, order, price,
+            _options.Value.ProtectiveStopCatastrophicPercent, _options.Value.ReopenBackstopHoldMinutes, plan);
+        if (why is null) return false;
+
+        var first = _haltHoldReported.Add($"{order.ArmedId}:{phase.Phase}:{phase.SinceUtc:O}");
+        if (_marketPhase.Rollout != RuleRollout.On)
+        {
+            if (first && _repository is TradingAgent.Persistence.IRuleShadowLog log)
+            {
+                try
+                {
+                    await log.RecordRuleShadowDecisionAsync(new TradingAgent.Persistence.RuleShadowDecision(
+                        DateTime.UtcNow, TradingAgent.Market.MarketStateService.Rule, order.Symbol, order.ArmedId,
+                        "Fire", "Hold", why), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "[ArmedOrders][Shadow] The decision log could not be written.");
+                }
+            }
+            return false;
+        }
+
+        if (first)
+            _logger.LogWarning("[ArmedOrders] {ArmedId} ({Symbol}) met its trigger but is held: {Why}",
+                order.ArmedId, order.Symbol, why);
+        return true;
+    }
 
     /// <summary>
     /// Whether a protective stop's local backstop must hold fire, and why. Null means it may proceed.
@@ -1574,6 +1672,9 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
                 string? reason = null;
                 if (proposal.CreatedUtc < ttlCutoff)
                     reason = $"Not acted on within {options.TtlHours}h of being raised.";
+                else if (ProtectiveStopTriggerHandler.DeadlineOf(proposal.Proposal) is { } deadline
+                         && DateTime.UtcNow > deadline)
+                    reason = "Not approved before its deadline.";
                 else if (drift > 0 && DriftedTooFar(proposal, live, drift) is { } drifted)
                     reason = drifted;
 

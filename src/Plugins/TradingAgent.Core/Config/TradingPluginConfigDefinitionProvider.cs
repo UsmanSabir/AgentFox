@@ -86,6 +86,59 @@ public sealed class TradingPluginConfigDefinitionProvider : IPluginConfigDefinit
                 },
                 new PluginConfigFieldDefinition
                 {
+                    Key = ProtectionFeatures.SettingKey,
+                    Label = "Protection features (preview)",
+                    Description = "Shows the protection panels, coverage badges and banner, and turns on their alerts and " +
+                                  "proposals: coverage, exit rules, stop advice, pre-event, corporate actions, portfolio " +
+                                  "review and the daily loss limit. Off by default while it is evaluated. The order " +
+                                  "safety fixes run either way.",
+                    Type = "boolean",
+                    DefaultValue = options.ProtectionFeaturesEnabled
+                },
+                new PluginConfigFieldDefinition
+                {
+                    Key = ProtectiveStopActionSetting.SettingKey,
+                    Label = "Protective stops",
+                    Description = "What a protective stop does at its trigger. Place: the stop rests at the broker and works " +
+                                  "even while the agent is down (the default). Alert: nothing is placed; you are told when " +
+                                  "the price reaches the stop and nothing is sold. Ask: nothing is placed; at the stop you " +
+                                  "get a sell proposal to approve, and if you do not approve it in time nothing is sold. " +
+                                  "Alert and Ask work only while the agent runs, and a fast fall or a gap can pass the level " +
+                                  "first. Needs the protection features on. A stop already at the broker stays there until " +
+                                  "it is cancelled or the session ends.",
+                    Type = "select",
+                    DefaultValue = options.ProtectiveStopAction.ToString(),
+                    Options = ["Place", "Alert", "Ask"]
+                },
+                new PluginConfigFieldDefinition
+                {
+                    Key = "exitRulesAction",
+                    Label = "Exit rules",
+                    Description = "What a position plan's exit rules do when they fire. Propose: a trade proposal you " +
+                                  "approve (the default). Act: the sale is armed (in ApprovalRequired it still asks). Off.",
+                    Type = "select",
+                    DefaultValue = options.ExitRulesAction.ToString(),
+                    Options = ["Off", "Propose", "Act"]
+                },
+                new PluginConfigFieldDefinition
+                {
+                    Key = "dailyLossLimitPct",
+                    Label = "Daily loss limit (%)",
+                    Description = "When the day's loss reaches this percent of the start-of-day value, new buys switch off " +
+                                  "until the next session. Protective stops and sells keep working. 0 turns it off.",
+                    Type = "number",
+                    DefaultValue = options.DailyLossLimitPct
+                },
+                new PluginConfigFieldDefinition
+                {
+                    Key = "dailyLossLimitPkr",
+                    Label = "Daily loss limit (PKR)",
+                    Description = "The same as an amount; whichever limit is reached first applies. 0 turns it off.",
+                    Type = "number",
+                    DefaultValue = options.DailyLossLimitPkr
+                },
+                new PluginConfigFieldDefinition
+                {
                     Key = "killSwitch",
                     Label = "Kill switch (FullStop)",
                     Description = "Legacy emergency stop. On is FullStop and overrides Trading stop; to resume, turn " +

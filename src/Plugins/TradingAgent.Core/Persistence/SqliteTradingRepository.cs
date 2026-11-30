@@ -2108,6 +2108,46 @@ public sealed partial class SqliteTradingRepository : ITradingRepository, IAutom
                     ON protective_stops(state, symbol);
                 CREATE INDEX IF NOT EXISTS ix_protective_stops_parent
                     ON protective_stops(parent_armed_id);
+                -- One row per native order a protective stop placed (IProtectiveStopOrderLedger), so coverage is
+                -- judged order by order against the book rather than from placed_qty, which cannot tell
+                -- "placed today" from "still resting" once a halt or a manual cancel takes the order away.
+                CREATE TABLE IF NOT EXISTS protective_stop_orders (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stop_id           TEXT NOT NULL,
+                    session_date      TEXT NOT NULL,
+                    -- NULL when the broker gave no number: such an order is never assumed gone.
+                    order_no          TEXT NULL,
+                    qty               INTEGER NOT NULL,
+                    placed_utc        TEXT NOT NULL,
+                    state             TEXT NOT NULL DEFAULT 'resting',
+                    first_absent_utc  TEXT NULL,
+                    last_seen_utc     TEXT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_protective_stop_orders_session
+                    ON protective_stop_orders(session_date, stop_id);
+                -- The owner's protection plan per held position (IPositionPlanStore, plan step 9). The plan is JSON so the
+                -- step-10 rules can add fields without a migration; the version is optimistic concurrency.
+                CREATE TABLE IF NOT EXISTS position_plans (
+                    symbol      TEXT PRIMARY KEY,
+                    plan_json   TEXT NOT NULL,
+                    version     INTEGER NOT NULL,
+                    updated_utc TEXT NOT NULL,
+                    updated_by  TEXT NULL
+                );
+                -- The decision log for rules running in Shadow (IRuleShadowLog): one row per pass where the shadow
+                -- rule would have decided differently from the acting one.
+                CREATE TABLE IF NOT EXISTS rule_shadow_decisions (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recorded_utc      TEXT NOT NULL,
+                    rule              TEXT NOT NULL,
+                    symbol            TEXT NULL,
+                    subject_id        TEXT NULL,
+                    current_decision  TEXT NOT NULL,
+                    shadow_decision   TEXT NOT NULL,
+                    detail            TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_rule_shadow_decisions_time
+                    ON rule_shadow_decisions(recorded_utc, rule);
                 -- Edition-neutral strategy lifecycle state. Profile JSON is opaque to core: a plugin
                 -- owns its rules while core supplies one durable, auditable storage seam.
                 CREATE TABLE IF NOT EXISTS automation_strategy_assignments (
@@ -3488,6 +3528,60 @@ public sealed partial class SqliteTradingRepository : ITradingRepository, IAutom
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) stops.Add(ReadProtectiveStop(reader));
         return stops;
+    }
+
+    public async Task<bool> SetProtectiveStopMarketIfMissedAsync(string stopId, bool enabled, CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+        await using var connection = await OpenAsync(ct);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+
+        var stop = connection.CreateCommand();
+        stop.Transaction = transaction;
+        stop.CommandText = """
+            UPDATE protective_stops SET sell_at_market_if_missed = $on
+             WHERE stop_id = $id AND state = 'active'
+            RETURNING backstop_armed_id, stop_trigger, stop_limit
+            """;
+        stop.Parameters.AddWithValue("$id", stopId);
+        stop.Parameters.AddWithValue("$on", enabled ? 1 : 0);
+        string? backstop = null, trigger = null, limit = null;
+        var found = false;
+        await using (var reader = await stop.ExecuteReaderAsync(ct))
+        {
+            if (await reader.ReadAsync(ct))
+            {
+                found = true;
+                backstop = reader.IsDBNull(0) ? null : reader.GetString(0);
+                trigger = reader.IsDBNull(1) ? null : reader.GetString(1);
+                limit = reader.IsDBNull(2) ? null : reader.GetString(2);
+            }
+        }
+        if (!found)
+        {
+            await transaction.RollbackAsync(ct);
+            return false;
+        }
+
+        // The backstop is this stop expressed locally (ArmBackstopAsync): a market sale when set, a stop-limit otherwise.
+        // Only while it is still armed: one already firing goes out as it was, and the next one is armed from the row.
+        if (backstop is not null)
+        {
+            var armed = connection.CreateCommand();
+            armed.Transaction = transaction;
+            armed.CommandText = """
+                UPDATE armed_orders SET order_type = $type, price = $price, limit_price = $limit
+                 WHERE armed_id = $id AND state = 'armed'
+                """;
+            armed.Parameters.AddWithValue("$id", backstop);
+            armed.Parameters.AddWithValue("$type", enabled ? "MARKET" : "STOPLOSS");
+            armed.Parameters.AddWithValue("$price", enabled ? DBNull.Value : (object?)trigger ?? DBNull.Value);
+            armed.Parameters.AddWithValue("$limit", enabled ? DBNull.Value : (object?)limit ?? DBNull.Value);
+            await armed.ExecuteNonQueryAsync(ct);
+        }
+
+        await transaction.CommitAsync(ct);
+        return true;
     }
 
     public async Task<bool> TrySetProtectiveStopStateAsync(
