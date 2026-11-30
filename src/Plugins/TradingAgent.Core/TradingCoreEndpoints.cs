@@ -79,6 +79,28 @@ public sealed partial class TradingCoreEndpoints
 /// <paramref name="Active"/> when given; an unrecognised value is refused rather than guessed.</param>
 public sealed record KillSwitchRequest(bool Active, string? Reason = null, string? Mode = null);
 
+/// <summary>The daily loss limit (plan step 8): a percent of the start-of-day value and/or an amount; 0 = off.</summary>
+public sealed record DailyLossLimitRequest(decimal? LimitPct, decimal? LimitPkr);
+
+/// <summary>Protect a held stock from the dashboard (P0). Quantity defaults to every share no active stop covers.</summary>
+/// <param name="SellAtMarketIfMissed">The new stop's "sell at market if missed"; absent, the position plan's default, else off.</param>
+public sealed record ProtectHoldingRequest(string? Symbol, decimal? Trigger, decimal? Limit = null, int? Quantity = null, string? Reason = null,
+    bool? SellAtMarketIfMissed = null);
+
+/// <summary>Turns an active stop's "sell at market if missed" on or off (gap review GAP 1). The reason is recorded.</summary>
+public sealed record MarketIfMissedRequest(bool? Enabled, string? Reason = null);
+
+/// <summary>New levels for a protective stop; <paramref name="ConfirmLower"/> must be true to move it down.</summary>
+public sealed record MoveStopRequest(decimal? Trigger, decimal? Limit, bool? ConfirmLower = null, string? Reason = null,
+    int? DesiredQuantity = null);
+
+/// <summary>Keep a protective stop off the book: <c>wait</c> (for <paramref name="Minutes"/>), <c>off-today</c>, or
+/// <c>release</c> to put it back now.</summary>
+public sealed record StopHoldRequest(string? Action, int? Minutes = null, string? Reason = null);
+
+/// <summary>A position plan to save, and the version it was read at (0 for a new plan).</summary>
+public sealed record PositionPlanRequest(TradingAgent.Watchlist.PositionPlan Plan, int ExpectedVersion);
+
 /// <summary>The owner's confirmed trading mode (plan step 6).</summary>
 public sealed record TradingModeRequest(string? Mode);
 

@@ -111,6 +111,274 @@ public sealed partial class TradingCoreEndpoints
             return Results.Ok(new { sessionEstablished, reconciliation = snapshot });
         }).RequireAuthorization("TradingTrader");
 
+        // Move a protective stop (plan step 10; owner Q7): a raise needs nothing more; a LOWER needs `confirmLower` and is
+        // recorded with who confirmed it — the only way a stop moves down besides an automated corporate action.
+        // The repository's guard enforces both; this endpoint only supplies the authority a person gave.
+        trading.MapPost("/protective-stops/{stopId}/move", async (
+            string stopId, MoveStopRequest body, ITradingRepository repository, HttpContext http, CancellationToken ct) =>
+        {
+            var current = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+                .FirstOrDefault(s => s.StopId == stopId && s.State == "active");
+            if (current is null)
+                return Results.NotFound(new { error = "not_found", message = "No active protective stop has that id." });
+            if (body.Trigger is not > 0 || body.Limit is not > 0 || body.Limit > body.Trigger)
+                return Results.BadRequest(new { error = "invalid_levels", message = "The limit must be positive and at or below the trigger." });
+
+            var lowering = body.Trigger < current.StopTrigger;
+            if (lowering && body.ConfirmLower != true)
+                return Results.BadRequest(new
+                {
+                    error = "confirm_lower",
+                    message = $"{body.Trigger} is below the current {current.StopTrigger} stop. Lowering a stop needs an explicit confirmation."
+                });
+
+            var who = http.User.Identity?.Name ?? "owner";
+            var successor = current with
+            {
+                StopId = Guid.NewGuid().ToString("N"),
+                StopTrigger = body.Trigger.Value,
+                StopLimit = body.Limit.Value,
+                DesiredQuantity = body.DesiredQuantity is > 0 ? body.DesiredQuantity.Value : current.DesiredQuantity,
+                SupersedesStopId = current.StopId,
+                PlacedQuantity = 0, LastPlacedSessionDate = null, LastOrderNo = null, LocalBackstopArmedId = null,
+                CreatedUtc = DateTime.UtcNow,
+                Note = body.Reason ?? current.Note,
+                LoweringAuthorizedBy = lowering ? $"{who}, confirmed{(body.Reason is { Length: > 0 } r ? $": {r}" : "")}" : null
+            };
+            try { await repository.SaveProtectiveStopAsync(successor, ct); }
+            catch (Exception ex) when (ex is ProtectiveStopLoweringRefusedException or ProtectiveStopSupersedeConflictException)
+            {
+                return Results.Conflict(new { error = "refused", message = ex.Message });
+            }
+            http.RequestServices.GetService<ProtectiveStopWorker>()?.TriggerSoon();
+            return Results.Ok(new { stopId = successor.StopId, replaces = current.StopId, lowered = lowering });
+        }).RequireAuthorization("TradingRiskManager");
+
+        // "Sell at market if missed" on an existing stop (gap review GAP 1, owner 2026-11-30). The row only: the order at the
+        // broker is a stop-limit until it strands and is not touched, so nothing is cancelled or replaced. Recorded in the
+        // decision log with who and why. Risk-manager, as a move is: it decides at what price a held position may be sold.
+        trading.MapPost("/protective-stops/{stopId}/market-if-missed", async (
+            string stopId, MarketIfMissedRequest body, ITradingRepository repository, HttpContext http, CancellationToken ct) =>
+        {
+            if (body.Enabled is not { } enabled)
+                return Results.BadRequest(new { error = "invalid", message = "Say whether to turn it on or off." });
+            var stop = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+                .FirstOrDefault(s => s.StopId == stopId && s.State == "active");
+            if (stop is null || !await repository.SetProtectiveStopMarketIfMissedAsync(stopId, enabled, ct))
+                return Results.NotFound(new { error = "not_found", message = "No active protective stop has that id." });
+
+            var who = http.User.Identity?.Name ?? "owner";
+            var reason = string.IsNullOrWhiteSpace(body.Reason) ? null : body.Reason.Trim()[..Math.Min(200, body.Reason.Trim().Length)];
+            if (repository is IRuleShadowLog log)
+            {
+                try
+                {
+                    await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, "operator.stop-option", stop.Symbol,
+                        stopId, stop.SellAtMarketIfMissed ? "Market if missed: on" : "Market if missed: off",
+                        enabled ? "Market if missed: on" : "Market if missed: off",
+                        $"Changed by {who}{(reason is null ? "" : $": {reason}")}. Stop {stop.StopTrigger} / {stop.StopLimit}."), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    http.RequestServices.GetService<ILogger<TradingCoreEndpoints>>()?.LogWarning(ex, "[ProtectiveStops] The change was made but not logged.");
+                }
+            }
+            http.RequestServices.GetService<ILogger<TradingCoreEndpoints>>()?.LogWarning(
+                "[ProtectiveStops] {StopId} ({Symbol}): sell at market if missed turned {State} by {Who}. {Reason}",
+                stopId, stop.Symbol, enabled ? "ON" : "OFF", who, reason);
+            var worker = http.RequestServices.GetService<ProtectiveStopWorker>();
+            var marketOrders = worker?.MarketOrdersAllowed;
+            return Results.Ok(new
+            {
+                stopId, symbol = stop.Symbol, sellAtMarketIfMissed = enabled, marketOrdersAllowed = marketOrders,
+                message = !enabled ? "Off: if this stop triggers and does not fill, its order stays resting and you are told."
+                    : marketOrders == false
+                        ? "On, but market orders are off in the broker settings, so a missed stop still cannot be sold at market."
+                        : "On: if this stop triggers and does not fill within the grace, it is sold at market, at any price."
+            });
+        }).RequireAuthorization("TradingRiskManager");
+
+        // A stop kept off the book (owner, 2026-11-29; ExternalCancels): after its order was cancelled outside Stockji, or
+        // to free the shares for a sale by hand. action: "wait" (off for `minutes`, default ExternalCancelHoldMinutes,
+        // then put back over what is still held), "off-today" (not put back this session), "release" (put back now).
+        // Keeping a stop off leaves the shares unprotected, hence the risk-manager authorisation, as for a move.
+        trading.MapPost("/protective-stops/{stopId}/hold", async (
+            string stopId, StopHoldRequest body, ITradingRepository repository, HttpContext http, CancellationToken ct) =>
+        {
+            var stop = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+                .FirstOrDefault(s => s.StopId == stopId && s.State == "active");
+            if (stop is null)
+                return Results.NotFound(new { error = "not_found", message = "No active protective stop has that id." });
+            if (http.RequestServices.GetService<ProtectiveStopWorker>() is not { } worker)
+                return Results.Problem("The protective-stop worker is not running.", statusCode: 503);
+
+            var kind = (body.Action ?? "").Trim().ToLowerInvariant() switch
+            {
+                "wait" => ExternalCancelHold.Wait,
+                "off-today" => ExternalCancelHold.OffToday,
+                "release" => null,
+                _ => "invalid"
+            };
+            if (kind == "invalid")
+                return Results.BadRequest(new { error = "invalid_action", message = "action is wait, off-today or release." });
+
+            var who = http.User.Identity?.Name ?? "owner";
+            var hold = await worker.SetExternalHoldAsync(stop, kind,
+                $"{who}: {body.Action}{(body.Reason is { Length: > 0 } r ? $" ({r})" : "")}", ct, body.Minutes);
+            return Results.Ok(new
+            {
+                stopId, symbol = stop.Symbol, held = hold is not null, kind = hold?.Kind,
+                untilUtc = hold is { Kind: ExternalCancelHold.Wait } ? hold.UntilUtc : (DateTime?)null
+            });
+        }).RequireAuthorization("TradingRiskManager");
+
+        // Whether this account shows the protection UI and gets its alerts (ProtectionFeatures; off by default). The UI
+        // reads it once per page; an older agent without this route is read as off.
+        // stopAction is the EFFECTIVE value (Place whenever the features are off), so the page never shows a choice that
+        // is not in force; stopActionSetting is the Settings key the page writes.
+        trading.MapGet("/protection/features", (ProtectionFeatures features, ProtectiveStopActionSetting stopAction) =>
+            Results.Ok(new
+            {
+                enabled = features.Enabled, setting = ProtectionFeatures.SettingKey,
+                stopAction = stopAction.Current.ToString(), stopActionSetting = ProtectiveStopActionSetting.SettingKey
+            }));
+
+        // Every protection parameter as it is NOW (gap review GAP 3, owner 2026-11-30): the catalog with each one's current
+        // value, and whether Settings set it. Read only: switching a rule stays an owner decision, rule by rule.
+        trading.MapGet("/protection/rules", (IOptions<TradingAgentOptions> options, PluginConfigManager configs) =>
+        {
+            var runtime = configs.GetConfig("trading-agent");
+            return Results.Ok(new
+            {
+                rules = ProtectionParameters.All.Select(p =>
+                {
+                    var (value, fromSettings) = ProtectionParameters.CurrentOf(p, options.Value, runtime);
+                    return new { group = p.Group, path = p.Path, unit = p.Unit, meaning = p.Meaning, settingsKey = p.RuntimeKey,
+                        value, fromSettings, @default = ProtectionParameters.DefaultOf(p) };
+                })
+            });
+        });
+
+        // P0 coverage (owner, 2026-11-28): every holding's protection status, armed sells labelled, proposed stops.
+        trading.MapGet("/protection/coverage", async (HttpContext http, CancellationToken ct) =>
+            Results.Ok(await ProtectionCoverageWatch.ReadAsync(http.RequestServices, ct)));
+
+        // Protect a holding (P0 "propose stop"): the owner's click on a proposed — or their own — stop. Sized against the
+        // last healthy custody read less what active stops already cover; never above the price. Placed by the stop worker.
+        trading.MapPost("/protective-stops", async (
+            ProtectHoldingRequest body, ITradingRepository repository, TradingReconciliationState reconciliation,
+            IOptions<TradingAgentOptions> options, HttpContext http, CancellationToken ct) =>
+        {
+            var symbol = (body.Symbol ?? "").Trim().ToUpperInvariant();
+            if (symbol.Length == 0 || body.Trigger is not > 0)
+                return Results.BadRequest(new { error = "invalid", message = "A symbol and a positive trigger are required." });
+            var snapshot = reconciliation.Current;
+            if (!snapshot.Supported || !snapshot.Healthy)
+                return Results.Conflict(new { error = "account_unread", message = "The account could not be read just now, so nothing was set. Try again shortly." });
+            var held = (int)Math.Floor(snapshot.Positions.Where(p => p.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)).Sum(p => p.Quantity));
+            var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+                .Where(s => s.State == "active" && s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)).ToList();
+            var free = held - stops.Sum(s => s.DesiredQuantity);
+            if (free <= 0)
+                return Results.Conflict(new { error = "covered", message = held <= 0 ? $"{symbol} is not held." : $"Every {symbol} share already has a stop." });
+            var quantity = body.Quantity is > 0 ? Math.Min(body.Quantity.Value, free) : free;
+
+            var plan = repository is IPositionPlanStore store ? await store.GetPositionPlanAsync(symbol, ct) : null;
+            var limit = body.Limit is > 0 ? body.Limit.Value : PositionPlans.LimitFor(body.Trigger.Value, plan, options.Value.StopLimitOffsetPct);
+            if (limit > body.Trigger)
+                return Results.BadRequest(new { error = "invalid_levels", message = "The limit must be at or below the trigger." });
+            var last = http.RequestServices.GetService<CompositeLiveQuoteSource>() is { } quotes
+                       && (await quotes.GetQuotesAsync(ct)).Quotes.TryGetValue(symbol, out var q) ? q.Current : null;
+            if (last is > 0 && body.Trigger >= last)
+                return Results.BadRequest(new { error = "above_price", message = $"A stop at {body.Trigger} is at or above the price {last}: it would sell at once." });
+
+            var who = http.User.Identity?.Name ?? "owner";
+            var now = DateTime.UtcNow;
+            var stop = new ProtectiveStop
+            {
+                StopId = Guid.NewGuid().ToString("N"),
+                Symbol = symbol,
+                StopTrigger = body.Trigger.Value,
+                StopLimit = limit,
+                DesiredQuantity = quantity,
+                Recurring = true,
+                State = "active",
+                StateReason = $"Set from the dashboard by {who} on {quantity} held share(s).",
+                OperatorOriginated = true,
+                // The request's own choice, else the stock's plan default (GAP 2), else off.
+                SellAtMarketIfMissed = PositionPlans.MarketIfMissed(body.SellAtMarketIfMissed, plan),
+                CreatedUtc = now,
+                FillConfirmedUtc = now,
+                Note = body.Reason
+            };
+            await repository.SaveProtectiveStopAsync(stop, ct);
+            http.RequestServices.GetService<ProtectiveStopWorker>()?.TriggerSoon();
+            return Results.Ok(new { stopId = stop.StopId, symbol, quantity, trigger = stop.StopTrigger, limit });
+        }).RequireAuthorization("TradingRiskManager");
+
+        // Position plans (plan step 9): the owner's protection plan per held position. Writes name the version they read.
+        trading.MapGet("/position-plans", async (ITradingRepository repository, CancellationToken ct) =>
+            repository is IPositionPlanStore store
+                ? Results.Ok(new { supported = true, plans = await store.GetPositionPlansAsync(ct) })
+                : Results.Ok(new { supported = false, plans = Array.Empty<PositionPlan>() }));
+
+        trading.MapPut("/position-plans/{symbol}", async (
+            string symbol, PositionPlanRequest body, ITradingRepository repository, HttpContext http, CancellationToken ct) =>
+        {
+            if (repository is not IPositionPlanStore store)
+                return Results.Json(new { error = "unsupported", message = "This agent keeps no position plans." }, statusCode: 501);
+            var plan = body.Plan with
+            {
+                Symbol = symbol.Trim().ToUpperInvariant(),
+                // Unset stays unset: the mode then follows the position's origin (PositionModes.Effective).
+                Mode = string.IsNullOrWhiteSpace(body.Plan.Mode) ? null : body.Plan.Mode.Trim().ToUpperInvariant(),
+                UpdatedBy = http.User.Identity?.Name ?? "trading-dashboard"
+            };
+            if (PositionPlans.Validate(plan) is { Count: > 0 } problems)
+                return Results.BadRequest(new { error = "invalid_plan", message = string.Join(" ", problems), problems });
+            return await store.TrySavePositionPlanAsync(plan, body.ExpectedVersion, ct) is { } saved
+                ? Results.Ok(saved)
+                : Results.Conflict(new { error = "version_conflict", message = "The plan changed since it was read. Reload it and try again." });
+        }).RequireAuthorization("TradingRiskManager");
+
+        trading.MapDelete("/position-plans/{symbol}", async (string symbol, ITradingRepository repository, CancellationToken ct) =>
+            repository is IPositionPlanStore store && await store.DeletePositionPlanAsync(symbol, ct)
+                ? Results.NoContent()
+                : Results.NotFound()).RequireAuthorization("TradingRiskManager");
+
+        // The dead-man's report (plan step 7): alive, reading the broker, priced, stops placed. The same body the
+        // heartbeat pushes to the fleet watchdog.
+        trading.MapGet("/health", (TradingHealthReporter reporter) => Results.Ok(reporter.Report()));
+
+        // Operator access (owner P0, 2026-11-28): every time the hosting operator read this account's data, and why.
+        trading.MapGet("/operator-reads", (IOptions<TradingAgentOptions> options, IConfiguration configuration) =>
+        {
+            var path = OperatorReads.PathFor(options, configuration);
+            return Results.Ok(new { hosted = File.Exists(path), reads = OperatorReads.Read(path) });
+        });
+
+        // Daily loss (plan step 8): the guard's last check, and the limit, which the owner may change (Settings overlay).
+        trading.MapGet("/daily-loss", (HttpContext http) =>
+            http.RequestServices.GetService<TradingAgent.Risk.DailyLossGuard>() is { } guard
+                ? Results.Ok(guard.Status)
+                : Results.Ok(new { state = "unsupported" }));
+
+        trading.MapPut("/daily-loss", async (DailyLossLimitRequest body, PluginConfigManager configs, HttpContext http,
+            ILogger<TradingCoreEndpoints> logger) =>
+        {
+            if (body.LimitPct is < 0 or > 50 || body.LimitPkr is < 0)
+                return Results.BadRequest(new { error = "invalid_limit", message = "The percent must be between 0 and 50 (0 = off), the amount 0 or more." });
+            var changes = new Dictionary<string, object?>();
+            if (body.LimitPct is { } pct) changes["dailyLossLimitPct"] = pct;
+            if (body.LimitPkr is { } pkr) changes["dailyLossLimitPkr"] = pkr;
+            if (changes.Count == 0) return Results.BadRequest(new { error = "nothing", message = "Give a percent, an amount, or both." });
+            await configs.MergeConfigAsync("trading-agent", changes);
+            logger.LogWarning("[DailyLoss] Limit changed by {Who}: {Changes}.", http.User.Identity?.Name ?? "owner",
+                string.Join(", ", changes.Select(c => $"{c.Key}={c.Value}")));
+            var guard = http.RequestServices.GetService<TradingAgent.Risk.DailyLossGuard>();
+            return Results.Ok(guard is null ? new { saved = true } : (object)await guard.CheckAndRecordAsync(http.RequestAborted));
+        }).RequireAuthorization("TradingRiskManager");
+
         // How this account trades, and whether its owner has confirmed it (plan step 6, owner 2026-11-28). New hosted
         // tenants are provisioned in ApprovalRequired; nobody is switched silently — every account shows a notice until
         // its owner confirms a mode here, and keeping the current one is a valid confirmation.
@@ -169,6 +437,19 @@ public sealed partial class TradingCoreEndpoints
             logger.LogWarning("[TradingAgent] Trading mode confirmed as {Mode} via web API.", choice.Mode);
             return Results.Ok(new { executionMode = choice.Mode, confirmed = true });
         }).RequireAuthorization("TradingRiskManager");
+
+        // The decision log for rules running in Shadow (RuleRollout): every pass where a shadow rule would have
+        // decided differently from the acting one. Read-only; this is what the owner reviews before switching a
+        // rule On.
+        trading.MapGet("/shadow-decisions", async (
+            ITradingRepository repository, int? days, string? rule, CancellationToken ct) =>
+        {
+            if (repository is not IRuleShadowLog log)
+                return Results.Ok(new { supported = false, decisions = Array.Empty<RuleShadowDecision>() });
+            var since = DateTime.UtcNow.AddDays(-Math.Clamp(days ?? 7, 1, 90));
+            var decisions = await log.GetRuleShadowDecisionsAsync(since, string.IsNullOrWhiteSpace(rule) ? null : rule, ct);
+            return Results.Ok(new { supported = true, sinceUtc = since, count = decisions.Count, decisions });
+        });
 
         // Dedicated, no-restart kill switch: flips the runtime policy overlay (same store the
         // generic /plugin-config/trading-agent editor writes to) so TradingRiskEngine picks it up

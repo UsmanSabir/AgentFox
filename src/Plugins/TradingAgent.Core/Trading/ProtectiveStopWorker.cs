@@ -13,6 +13,7 @@ using TradingAgent.Models;
 using TradingAgent.Observability;
 using TradingAgent.Persistence;
 using TradingAgent.Reconciliation;
+using TradingAgent.Research;
 using TradingAgent.Watchlist;
 
 namespace TradingAgent.Trading;
@@ -60,6 +61,7 @@ public sealed class ProtectiveStopWorker
     private readonly IOptions<TradingAgentOptions> _options;
     private readonly ILogger<ProtectiveStopWorker> _logger;
     private readonly IUserNotifier? _notifier;
+    private readonly ProtectiveStopActionSetting? _stopAction;
     private readonly IReadOnlyList<IStopReplacementObserver> _replacementObservers;
     private readonly TradingActivityLog? _activity;
 
@@ -88,6 +90,71 @@ public sealed class ProtectiveStopWorker
         new(StringComparer.Ordinal);
 
     private readonly IRuntimePluginOptions<AhkConfig>? _brokerConfig;
+    private readonly IMarketPhase? _marketPhase;
+
+    // External cancels (owner, 2026-11-29): stops kept off the book after the owner cancelled their order outside
+    // Stockji, by stop id; restored from the decision log once a day so a restart keeps them. And the recent
+    // departures of every stop, so a burst (a halt) is never mistaken for one person's cancel.
+    private readonly ConcurrentDictionary<string, ExternalCancelHold> _externalHolds = new(StringComparer.Ordinal);
+    private readonly List<(DateTime Utc, string StopId)> _recentDepartures = [];
+    private DateOnly? _holdsRestoredFor;
+    private readonly CompositeLiveQuoteSource? _quotes;
+    private readonly TradingAgent.AhlAnalytics.AhlAnalyticsClient? _analytics;
+
+    /// <summary>The halt a "skipped while halted" line was last written for, so a long halt logs it once.</summary>
+    private DateTime? _haltSkipLoggedFor;
+
+    /// <summary>
+    /// On the reopen after a halt: forget every backoff the halt caused and ask for a pass at once (plan step 5).
+    ///
+    /// <para>
+    /// Every refusal during the halt was the venue's, not the order's, so a backoff earned then says nothing about an
+    /// order placed now — keeping it is exactly what held a re-placement back after trading resumed (the KnownGap the
+    /// step-1 harness pinned). The pass reads a fresh account snapshot, which is the reconcile; live coverage then sees
+    /// which stop orders the halt cancelled and re-places them. In Shadow nothing is cleared; the decision log says it
+    /// would have been.
+    /// </para>
+    /// </summary>
+    private void OnMarketPhaseChanged(MarketPhaseReading previous, MarketPhaseReading next)
+    {
+        if (next.Phase != MarketPhase.ReopenSettling || previous.Phase != MarketPhase.Halted) return;
+        if (_marketPhase?.Rollout != RuleRollout.On) return;
+
+        // Raised on the market-state service's thread, so it only sets a flag; the pass clears the backoffs under its
+        // own gate, where every other access to them happens.
+        Interlocked.Exchange(ref _clearBackoffsOnNextPass, 1);
+        _logger.LogWarning("[ProtectiveStops] Market reopened after a halt: clearing refusal backoffs and reconciling now.");
+        TriggerSoon();
+    }
+
+    private int _clearBackoffsOnNextPass;
+
+    // ── What the dead-man reports (plan step 7) ──────────────────────────────
+
+    private DateTime? _lastPassUtc;
+    private int _openStops;
+
+    /// <summary>
+    /// Stops this worker KNOWS are not protected at the broker right now, with since when and why: a refusal, a missing
+    /// authorisation, a backoff, a reopen hold. Cleared as soon as the stop is placed or found covered. Memory only — a
+    /// restart forgets it and the next pass rebuilds it, which can under-report for one pass and never over-report.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, (string Symbol, DateTime SinceUtc, string Why)> _unprotected =
+        new(StringComparer.Ordinal);
+
+    public sealed record UnprotectedStop(string StopId, string Symbol, DateTime SinceUtc, string Why);
+
+    /// <param name="LastPassUtc">When a pass last ran inside a session; null if none has since start.</param>
+    public sealed record ProtectionHealth(DateTime? LastPassUtc, int OpenStops, IReadOnlyList<UnprotectedStop> Unprotected);
+
+    public ProtectionHealth Health => new(_lastPassUtc, Volatile.Read(ref _openStops),
+        _unprotected.Select(kv => new UnprotectedStop(kv.Key, kv.Value.Symbol, kv.Value.SinceUtc, kv.Value.Why))
+            .OrderBy(u => u.SinceUtc).ToList());
+
+    private void MarkUnprotected(ProtectiveStop stop, string why) =>
+        _unprotected.AddOrUpdate(stop.StopId, _ => (stop.Symbol, DateTime.UtcNow, why), (_, prior) => prior with { Why = why });
+
+    private void MarkProtected(ProtectiveStop stop) => _unprotected.TryRemove(stop.StopId, out _);
 
     private DateTime _placementsBlockedUntilUtc = DateTime.MinValue;
     private TimeSpan _transientBackoff = TimeSpan.Zero;
@@ -191,8 +258,17 @@ public sealed class ProtectiveStopWorker
         TradingActivityLog? activity = null,
         IUserNotifier? notifier = null,
         IEnumerable<IStopReplacementObserver>? replacementObservers = null,
-        IRuntimePluginOptions<AhkConfig>? brokerConfig = null)
+        IRuntimePluginOptions<AhkConfig>? brokerConfig = null,
+        IMarketPhase? marketPhase = null,
+        CompositeLiveQuoteSource? quotes = null,
+        TradingAgent.AhlAnalytics.AhlAnalyticsClient? analytics = null,
+        ProtectiveStopActionSetting? stopAction = null)
     {
+        _stopAction = stopAction;
+        _analytics = analytics;
+        _marketPhase = marketPhase;
+        _quotes = quotes;
+        if (marketPhase is not null) marketPhase.Changed += OnMarketPhaseChanged;
         _brokerConfig = brokerConfig;
         _activity    = activity;
         _notifier    = notifier;
@@ -364,17 +440,39 @@ public sealed class ProtectiveStopWorker
     /// reasoning. Not awaited by design: the caller (e.g. a strategy's exit evaluation) must not be
     /// blocked on a broker round trip, and the periodic pass remains the durable fallback if this one
     /// is skipped, races another, or fails outright.
+    ///
+    /// <para>
+    /// <b>Coalesced.</b> A halt cancels every resting order at once and the venue pushes one event per order, so
+    /// eighteen positions would ask for eighteen back-to-back passes — eighteen account snapshots describing the
+    /// same account. Requests inside <see cref="TriggerBurstWindow"/> of each other share one pass, which starts
+    /// after the burst settles and therefore reads the account as the burst left it.
+    /// </para>
     /// </summary>
-    public void TriggerSoon() =>
+    public void TriggerSoon()
+    {
+        if (Interlocked.Exchange(ref _triggerPending, 1) == 1) return;
+
         _ = Task.Run(async () =>
         {
-            try { await RunNowAsync(); }
+            try
+            {
+                await Task.Delay(TriggerBurstWindow);
+                Interlocked.Exchange(ref _triggerPending, 0);
+                await RunNowAsync();
+            }
             catch (Exception ex)
             {
+                Interlocked.Exchange(ref _triggerPending, 0);
                 _logger.LogWarning(ex,
                     "[ProtectiveStops] On-demand pass failed; the periodic pass will try again.");
             }
         });
+    }
+
+    /// <summary>How long a triggered pass waits for a burst of requests to settle. See <see cref="TriggerSoon"/>.</summary>
+    internal static readonly TimeSpan TriggerBurstWindow = TimeSpan.FromSeconds(2);
+
+    private int _triggerPending;
 
     /// <inheritdoc cref="IProtectiveStopReleaser.RestoreSoon"/>
     public void RestoreSoon() => TriggerSoon();
@@ -384,6 +482,13 @@ public sealed class ProtectiveStopWorker
 
     private async Task RunPassCoreAsync(CancellationToken ct, bool allowRecentSnapshotReuse = false)
     {
+        if (Interlocked.Exchange(ref _clearBackoffsOnNextPass, 0) == 1)
+        {
+            _placementsBlockedUntilUtc = DateTime.MinValue;
+            _transientBackoff = TimeSpan.Zero;
+            _rejectedStopBackoff.Clear();
+        }
+
         using var scope = _scopes.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
 
@@ -394,6 +499,10 @@ public sealed class ProtectiveStopWorker
         foreach (var key in _strandedSince.Keys)
             if (!stops.Any(s => s.StopId == key))
                 _strandedSince.TryRemove(key, out _);
+        foreach (var key in _unprotected.Keys)
+            if (!stops.Any(s => s.StopId == key && s.State == "active"))
+                _unprotected.TryRemove(key, out _);
+        Volatile.Write(ref _openStops, stops.Count(s => s.State == "active"));
 
         if (stops.Count == 0) return;
 
@@ -415,6 +524,26 @@ public sealed class ProtectiveStopWorker
         // anyone trying to find where a stop's trigger is actually judged.
         var market = _calendar.GetStatus();
         if (!market.IsOpen) return;
+        _lastPassUtc = DateTime.UtcNow;
+
+        // A halt is inside the calendar's session, so the calendar alone kept this worker trying: every attempt was
+        // refused and every refusal started a backoff that outlived the halt. With halt handling On, nothing is
+        // attempted until the reopen; in Shadow the pass runs as before and the decision log notes it would not have.
+        if (_marketPhase?.Current is { Phase: MarketPhase.Halted } halt)
+        {
+            var first = _haltSkipLoggedFor != halt.SinceUtc;
+            _haltSkipLoggedFor = halt.SinceUtc;
+            if (_marketPhase.Rollout == RuleRollout.On)
+            {
+                if (first)
+                    _logger.LogWarning("[ProtectiveStops] Market halted ({Reason}); no stop is placed until it reopens.",
+                        halt.Reason);
+                return;
+            }
+            if (first)
+                await RecordShadowAsync(repository, MarketStateService.Rule, null, null, "Run the pass",
+                    "Skip passes until the reopen", $"Market halted: {halt.Reason}", ct);
+        }
 
         _activity?.Info("Stops", $"Checking {stops.Count} protective stop(s)");
 
@@ -488,6 +617,13 @@ public sealed class ProtectiveStopWorker
             }
         }
 
+        // Each stop's own orders, read once per pass, so coverage is judged against the book order by order
+        // (ProtectiveStopDecisions.LiveCoverage) rather than from the ledger's running total. Absent when the
+        // repository keeps no order history or the snapshot is not healthy; each stop then falls back to the
+        // ledger total exactly as before.
+        var coverage = await ReadCoverageInputsAsync(repository, snapshot, today, ct);
+        await RestoreExternalHoldsAsync(repository, today, ct);
+
         // A predecessor superseded mid-loop (see the hook in PlaceNativeStopAsync) is transitioned in
         // the DATABASE immediately, but the in-memory `stops` snapshot taken at the top of this pass
         // still shows it "active" — the newest-first ordering means the new stop it lost its place to
@@ -505,7 +641,7 @@ public sealed class ProtectiveStopWorker
                 if (stop.State == "pending_fill")
                     await WatchForFillAsync(repository, stop, holdings, resting, ct);
                 else
-                    await MaintainAsync(repository, stop, holdings, resting, today, stops, retiredThisPass, ct);
+                    await MaintainAsync(repository, stop, holdings, resting, today, stops, retiredThisPass, ct, coverage);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -809,7 +945,8 @@ public sealed class ProtectiveStopWorker
         DateOnly today,
         IReadOnlyList<ProtectiveStop> allStops,
         HashSet<string> retiredThisPass,
-        CancellationToken ct)
+        CancellationToken ct,
+        CoverageInputs? coverage = null)
     {
         if (stop.ParentArmedId is { } parentId)
         {
@@ -871,9 +1008,17 @@ public sealed class ProtectiveStopWorker
         var supersedeInFlight = stop.SupersedesStopId is { Length: > 0 } pendingPredecessorId
                              && allStops.Any(s => s.StopId == pendingPredecessorId);
 
+        // Live coverage is read before the shrink, so an order that already left the book is not shrunk in two passes
+        // when it can be re-placed in one. In Shadow it is still read here but never handed to a decision.
+        var rollout = _options.Value.ProtectiveStopLiveCoverage;
+        var liveCovered = rollout == RuleRollout.Off
+            ? null
+            : await ReadLiveCoverageAsync(stop, resting, today, coverage, acting: rollout == RuleRollout.On, ct);
+        var actingCoverage = rollout == RuleRollout.On ? liveCovered : null;
+
         if (held is { } heldForShrink
             && ProtectiveStopDecisions.ShrinkTo(
-                   stop, heldForShrink, resting, supersedeInFlight, today, siblings) is { } ceiling
+                   stop, heldForShrink, resting, supersedeInFlight, today, siblings, actingCoverage) is { } ceiling
             && !allStops.Any(s => s.SupersedesStopId == stop.StopId))
         {
             var successor = new ProtectiveStop
@@ -1001,8 +1146,16 @@ public sealed class ProtectiveStopWorker
             }
         }
 
+        // Live coverage acts only when On. In Shadow it is still read — against the real book, every pass — and any
+        // pass where it would have decided differently is written to the decision log, alerting nobody.
         var decision = ProtectiveStopDecisions.DecidePlacement(
-            stop, held, today, resting ?? [], excluded, cancelled);
+            stop, held, today, resting ?? [], excluded, cancelled,
+            rollout == RuleRollout.On ? liveCovered : null);
+
+        if (rollout == RuleRollout.Shadow && liveCovered is not null)
+            await LogShadowDisagreementAsync(repository, stop, decision,
+                ProtectiveStopDecisions.DecidePlacement(
+                    stop, held, today, resting ?? [], excluded, cancelled, liveCovered), ct);
 
         switch (decision.Action)
         {
@@ -1016,6 +1169,7 @@ public sealed class ProtectiveStopWorker
                         ct: ct);
                 }
                 await CloseAsync(repository, stop, decision.Reason, ct);
+                MarkProtected(stop);   // nothing left to protect
                 // The position going to zero usually means the stop fired — an exit the operator did
                 // not initiate, and the single most important thing on this worker to hear about.
                 await AlertOnceAsync(stop, "closed", today,
@@ -1028,10 +1182,512 @@ public sealed class ProtectiveStopWorker
             case PlacementAction.Skip:
                 _logger.LogDebug("[ProtectiveStops] {StopId} ({Symbol}): {Why}",
                     stop.StopId, stop.Symbol, decision.Reason);
+                // Covered (by this stop's own order, or one resting at its level) clears an earlier "unprotected";
+                // a skip for any other reason — unreadable, ambiguous, no free shares — leaves it as it was.
+                if (decision.Reason.StartsWith("Already placed", StringComparison.Ordinal)
+                    || decision.Reason.StartsWith($"A stop for {stop.Symbol} is already resting", StringComparison.Ordinal))
+                    MarkProtected(stop);
                 return;
         }
 
-        await PlaceNativeStopAsync(repository, stop, decision, today, allStops, resting, retiredThisPass, ct);
+        // Just after a reopen (owner Q2a): a native stop whose trigger the price has already fallen to or through would
+        // trigger the instant it rests — a sale in the first minutes, which the owner does not want unless the fall
+        // reaches the catastrophic level. So it waits out the settling minutes; one still above the price goes in now.
+        if (await HoldBreachedStopAfterReopenAsync(repository, stop, ct))
+        {
+            MarkUnprotected(stop, "held after the reopen: the price is at or below the trigger");
+            return;
+        }
+
+        // Cancelled outside Stockji by the owner (ExternalCancels), or kept off today at their request: not put back
+        // until the hold ends. An expired wait is released here, so the stop goes in on this very pass.
+        if (ExternalHoldFor(stop.StopId, today) is { } externalHold)
+        {
+            MarkUnprotected(stop, externalHold.Kind == ExternalCancelHold.OffToday
+                ? "kept off today at the owner's request"
+                : $"cancelled outside Stockji; put back after {PsxTime.Now(externalHold.UntilUtc):HH:mm} PKT");
+            return;
+        }
+
+        // Only an ACTING live reading may replace the ledger total; in Off and Shadow the total moves exactly as it did.
+        var coveredBefore = stop.LastPlacedSessionDate != today ? 0
+            : rollout == RuleRollout.On ? liveCovered ?? stop.PlacedQuantity
+            : stop.PlacedQuantity;
+        await PlaceNativeStopAsync(repository, stop, decision, today, allStops, resting, retiredThisPass, ct,
+            coveredBefore, coverage?.Ledger);
+    }
+
+    /// <summary>
+    /// True when this stop's native placement must wait out the reopen's settling minutes: the price is at or below its
+    /// trigger but not below the catastrophic level, or the price is unknown (the rule re-arms at once only where it is
+    /// PROVEN the stop is still above the market). Acts only with halt handling On; in Shadow it records what it would
+    /// have held and lets the placement proceed.
+    /// </summary>
+    private async Task<bool> HoldBreachedStopAfterReopenAsync(
+        ITradingRepository repository, ProtectiveStop stop, CancellationToken ct)
+    {
+        if (_marketPhase?.Current is not { Phase: MarketPhase.ReopenSettling } settling) return false;
+
+        decimal? price = null;
+        if (_quotes is not null)
+        {
+            try
+            {
+                var quotes = await _quotes.GetQuotesAsync(ct);
+                price = quotes.Quotes.TryGetValue(stop.Symbol, out var q) ? q.Current : null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "[ProtectiveStops] Live prices unavailable for the reopen check.");
+            }
+        }
+
+        // The position's own catastrophic level when its plan sets one (step 9), else trigger × (1 − default %).
+        PositionPlan? plan = null;
+        if (repository is IPositionPlanStore plans)
+        {
+            try { plan = await plans.GetPositionPlanAsync(stop.Symbol, ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "[ProtectiveStops] The position plan for {Symbol} could not be read.", stop.Symbol);
+            }
+        }
+        var catastrophic = PositionPlans.CatastrophicFor(stop.StopTrigger, plan, _options.Value.ProtectiveStopCatastrophicPercent);
+        if (price is { } p && (p > stop.StopTrigger || p < catastrophic)) return false;
+
+        var why = price is { } known
+            ? $"{stop.Symbol} trades at {known:0.##}, at or below the {stop.StopTrigger:0.##} trigger but above the "
+              + $"{catastrophic:0.##} catastrophic level; a stop placed now would trigger at once, so it waits for the "
+              + "settling minutes after the reopen."
+            : $"{stop.Symbol}'s price is not known, so it cannot be shown to be above the stop; it waits for the "
+              + "settling minutes after the reopen.";
+
+        var firstForThisReopen = MarkAlerted(stop, $"reopen-hold:{settling.SinceUtc:O}",
+            DateOnly.FromDateTime(_calendar.GetStatus().PktNow));
+
+        if (_marketPhase.Rollout != RuleRollout.On)
+        {
+            if (firstForThisReopen)
+                await RecordShadowAsync(repository, MarketStateService.Rule, stop.Symbol, stop.StopId,
+                    "Place the native stop", "Hold it until the reopen settles", why, ct);
+            return false;
+        }
+
+        if (firstForThisReopen) _logger.LogWarning("[ProtectiveStops] {StopId}: {Why}", stop.StopId, why);
+        return true;
+    }
+
+    /// <summary>
+    /// The lower-lock queue (plan step 10): a stranded stop on a stock locked at its lower circuit is re-queued AT the
+    /// lock, for time priority. Only for a position whose plan opts in; behind <c>LowerLockQueueEnabled</c>, which stays
+    /// off until the broker confirms such a sell is accepted during a lock — while off, it writes what it would have done
+    /// to the decision log (once per stop per day) and returns false. True when it acted (or is mid-way through acting).
+    /// </summary>
+    private async Task<bool> QueueAtLowerLockAsync(ITradingRepository repository, ProtectiveStop stop, string orderNo,
+        decimal limit, int? remaining, decimal? held, DateOnly today, CancellationToken ct)
+    {
+        if (repository is not IPositionPlanStore plans || _analytics is null) return false;
+        PositionPlan? plan;
+        try { plan = await plans.GetPositionPlanAsync(stop.Symbol, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "[ProtectiveStops] No plan read."); return false; }
+        if (plan is not { LowerLockQueue: true }) return false;
+
+        decimal? lowerLock = null, last = null;
+        try
+        {
+            var snapshot = await _analytics.GetMarketSnapshotAsync(forceRefresh: false, allowHandshake: false, ct: ct);
+            if (snapshot?.Equities is { } equities && equities.TryGetValue(stop.Symbol.ToUpperInvariant(), out var equity))
+                lowerLock = equity.LowerLock;
+            if (_quotes is not null && (await _quotes.GetQuotesAsync(ct)).Quotes.TryGetValue(stop.Symbol, out var q)) last = q.Current;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "[ProtectiveStops] The lower lock for {Symbol} could not be read.", stop.Symbol);
+            return false;
+        }
+
+        if (LowerLockQueue.RequeueAt(limit, last, lowerLock) is not { } lockPrice) return false;
+        var why = $"{stop.Symbol} is locked at its lower circuit {lockPrice:0.##}; the stop's limit {limit:0.##} rests above it "
+                  + "where nobody is buying. Re-queueing the sell at the lock joins the only queue that can trade today.";
+
+        if (!_options.Value.LowerLockQueueEnabled)
+        {
+            if (MarkAlerted(stop, "lower-lock-shadow", today))
+                await RecordShadowAsync(repository, "lower-lock-queue", stop.Symbol, stop.StopId,
+                    $"Leave the limit at {limit:0.##}", $"Re-queue at {lockPrice:0.##}", why, ct);
+            return false;
+        }
+
+        if (held is not { } holding || holding <= 0m) return true;
+        var cancelled = await _canceller.CancelOrderAsync(orderNo, ct);
+        if (!cancelled.Gone || cancelled.GoneUncancelled) return true;   // unconfirmed, or it traded: the next pass reads it
+        await MarkOwnCancelAsync(repository, stop.StopId, orderNo, "stranded", ct);
+
+        var quantity = (int)Math.Min(holding, remaining is > 0 ? remaining.Value : holding);
+        var signal = new TradingSignal
+        {
+            IsSignal = true, Action = "SELL", Symbol = stop.Symbol, Quantity = quantity, OrderType = "LIMIT",
+            EntryPrice = lockPrice, Confidence = "HIGH", RawMessage = $"protective-stop-lower-lock:{stop.StopId}"
+        };
+        var groups = new[] { (IReadOnlyList<TradingSignal>)[signal] };
+        var key = $"protective-stop-lower-lock:{stop.StopId}:{today:yyyyMMdd}:{orderNo}";
+        var approval = _approvals.Decide(groups, key, new ApprovalContext(null, ApprovalGate.ProtectionSource, stop.OperatorOriginated));
+        var result = approval.MayProceed ? await _manager.ExecuteGroupsAsync(groups, key, approval.Authorization, ct) : null;
+        var placed = result is { Executed: true } && result.Groups.FirstOrDefault()?.FirstOrDefault() is { Success: true };
+
+        _logger.LogWarning("[ProtectiveStops] {StopId} ({Symbol}): lower-lock re-queue at {Price} {Outcome}.",
+            stop.StopId, stop.Symbol, lockPrice, placed ? "placed" : "FAILED: " + (result?.Reason ?? approval.Reason));
+        await AlertOnceAsync(stop, placed ? "lower-lock-queued" : "lower-lock-failed", today, placed
+            ? $"🔒 **Locked at the lower circuit — {stop.Symbol}**\n• {why}\n• SELL {quantity:N0} queued at {lockPrice:0.##}"
+            : $"⚠️ **Lower-lock re-queue failed — {stop.Symbol} is not protected**\n• {result?.Reason ?? approval.Reason}\n_Sell by hand._");
+        return true;
+    }
+
+    /// <summary>One decision-log row for a rule running in Shadow; failures are logged and never block a pass.</summary>
+    private async Task RecordShadowAsync(ITradingRepository repository, string rule, string? symbol, string? subject,
+        string current, string shadow, string detail, CancellationToken ct)
+    {
+        _logger.LogWarning("[ProtectiveStops][Shadow] {Rule}: would {Shadow} where the current rule does {Current}. {Detail}",
+            rule, shadow, current, detail);
+        if (repository is not IRuleShadowLog log) return;
+        try
+        {
+            await log.RecordRuleShadowDecisionAsync(
+                new RuleShadowDecision(DateTime.UtcNow, rule, symbol, subject, current, shadow, detail), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[ProtectiveStops][Shadow] The decision log could not be written.");
+        }
+    }
+
+    /// <summary>
+    /// Records that THIS system cancelled one of a stop's orders, so live coverage does not mistake it for an order
+    /// that left the book on its own. <c>released</c>: stood down for a reducing sale, and re-placed over what
+    /// remains. <c>stranded</c>: cancelled after the price fell through its limit; it keeps counting for the rest
+    /// of the session, because re-placing at a trigger the market is already below would trigger, strand and be
+    /// cancelled again on every pass — the operator has been told to act instead.
+    /// </summary>
+    private async Task MarkOwnCancelAsync(
+        ITradingRepository repository, string stopId, string? orderNo, string state, CancellationToken ct)
+    {
+        if (repository is not IProtectiveStopOrderLedger ledger || orderNo is not { Length: > 0 } number) return;
+        try
+        {
+            var today = DateOnly.FromDateTime(_calendar.GetStatus().PktNow);
+            var ours = (await ledger.GetProtectiveStopOrdersAsync(today, ct))
+                .Where(o => o.StopId == stopId && o.IsOpen
+                         && TradingAgent.Reconciliation.OrderIdentity.Matches(o.OrderNo, null, number))
+                .Select(o => o with { State = state })
+                .ToList();
+            await ledger.UpdateProtectiveStopOrdersAsync(ours, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[ProtectiveStops] {StopId}: could not record cancelling order {OrderNo}.", stopId, number);
+        }
+    }
+
+    /// <summary>
+    /// What one pass needs to judge every stop's orders against the book. Null when there is no order history to
+    /// read (a repository without the ledger) or nothing trustworthy to read it against (an unhealthy snapshot).
+    /// </summary>
+    internal sealed record CoverageInputs(
+        IProtectiveStopOrderLedger Ledger,
+        IReadOnlyList<ProtectiveStopOrder> Orders,
+        IReadOnlyList<BrokerOrderEvent> Events,
+        IReadOnlyDictionary<string, string> Renumbered,
+        DateTime SnapshotUtc);
+
+    private async Task<CoverageInputs?> ReadCoverageInputsAsync(
+        ITradingRepository repository, BrokerReconciliationSnapshot? snapshot, DateOnly today, CancellationToken ct)
+    {
+        if (repository is not IProtectiveStopOrderLedger ledger || snapshot is not { Healthy: true }) return null;
+        try
+        {
+            var orders = await ledger.GetProtectiveStopOrdersAsync(today, ct);
+            var renumbered = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in snapshot.OrderRenumberings)
+                if (!string.IsNullOrWhiteSpace(r.From) && !string.IsNullOrWhiteSpace(r.To))
+                    renumbered[r.From.Trim()] = r.To.Trim();
+            return new CoverageInputs(ledger, orders, snapshot.OrderEvents, renumbered, snapshot.CheckedUtc);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Not fatal: every stop falls back to the ledger total, which is what ran before this existed.
+            _logger.LogWarning(ex, "[ProtectiveStops] The stop order ledger could not be read; using placed totals.");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// This stop's live coverage for today, or null to keep the ledger's running total — when there is nothing to
+    /// read, or when the stop placed today before the order ledger existed (no rows for it), where counting zero
+    /// would re-place a stop that may well still be resting.
+    /// </summary>
+    /// <summary>The rule name the decision log files live-coverage disagreements under.</summary>
+    internal const string LiveCoverageRule = "protective-stop.live-coverage";
+
+    /// <summary>
+    /// Writes one decision-log row when live coverage (in Shadow) would have decided differently from the rule that
+    /// acted. Agreement is not logged: the log is read to find the passes where switching the rule On changes
+    /// something, and every quiet pass would bury them.
+    /// </summary>
+    private async Task LogShadowDisagreementAsync(
+        ITradingRepository repository, ProtectiveStop stop, PlacementDecision acted, PlacementDecision shadow,
+        CancellationToken ct)
+    {
+        if (acted.Action == shadow.Action && acted.Quantity == shadow.Quantity) return;
+
+        static string Words(PlacementDecision d) => d.Action == PlacementAction.Place ? $"Place {d.Quantity}" : d.Action.ToString();
+
+        _logger.LogWarning(
+            "[ProtectiveStops][Shadow] {StopId} ({Symbol}): live coverage would {Shadow} where the current rule decided "
+            + "{Acted}. {Why}", stop.StopId, stop.Symbol, Words(shadow), Words(acted), shadow.Reason);
+
+        if (repository is not IRuleShadowLog log) return;
+        try
+        {
+            await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(
+                DateTime.UtcNow, LiveCoverageRule, stop.Symbol, stop.StopId, Words(acted), Words(shadow),
+                $"Live coverage: {shadow.Reason} Current rule: {acted.Reason}"), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[ProtectiveStops][Shadow] The decision log could not be written.");
+        }
+    }
+
+    // ── External cancels (owner, 2026-11-29) ─────────────────────────────────────────────────────
+
+    /// <summary>The hold keeping this stop off the book now, or null. An expired one is dropped.</summary>
+    public ExternalCancelHold? ExternalHoldFor(string stopId, DateOnly today)
+    {
+        if (!_externalHolds.TryGetValue(stopId, out var hold)) return null;
+        if (hold.Holds(DateTime.UtcNow, today)) return hold;
+        _externalHolds.TryRemove(stopId, out _);
+        return null;
+    }
+
+    /// <summary>Every hold in force, for the coverage report.</summary>
+    /// <summary>
+    /// Stops whose order has TRIGGERED and rests unfilled (the stranded detector), with when that was first seen and when
+    /// the grace (<see cref="TradingAgentOptions.ProtectiveStopMissedGraceSeconds"/>) runs out and it counts as missed.
+    /// Memory only, as the detector's own state is; for the coverage display.
+    /// </summary>
+    public IReadOnlyDictionary<string, (DateTime SinceUtc, DateTime MissedAtUtc)> Stranded
+    {
+        get
+        {
+            var grace = TimeSpan.FromSeconds(Math.Max(0, _options.Value.ProtectiveStopMissedGraceSeconds));
+            return _strandedSince.ToDictionary(p => p.Key, p => (p.Value.SinceUtc, p.Value.SinceUtc + grace), StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>Whether a missed stop set to sell at market can actually be sold at market (the broker's setting).</summary>
+    public bool MarketOrdersAllowed => _brokerConfig?.Current.AllowMarketOrders == true;
+
+    public IReadOnlyDictionary<string, ExternalCancelHold> ExternalHolds
+    {
+        get
+        {
+            var today = DateOnly.FromDateTime(_calendar.GetStatus().PktNow);
+            return _externalHolds.Values.Where(h => h.Holds(DateTime.UtcNow, today))
+                .ToDictionary(h => h.StopId, StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// Sets, or with <paramref name="kind"/> null releases, a stop's hold, and writes it to the decision log (its
+    /// durable record). A release asks for a pass now, so the stop goes back in at once.
+    /// </summary>
+    public async Task<ExternalCancelHold?> SetExternalHoldAsync(ProtectiveStop stop, string? kind, string why,
+        CancellationToken ct, int? minutes = null)
+    {
+        var now = DateTime.UtcNow;
+        var today = DateOnly.FromDateTime(_calendar.GetStatus().PktNow);
+        ExternalCancelHold? hold = kind switch
+        {
+            ExternalCancelHold.OffToday => new(stop.StopId, stop.Symbol, kind, DateTime.MaxValue, today, now, why),
+            ExternalCancelHold.Wait => new(stop.StopId, stop.Symbol, kind,
+                now.AddMinutes(Math.Clamp(minutes ?? _options.Value.ExternalCancelHoldMinutes, 1, 24 * 60)), today, now, why),
+            _ => null
+        };
+        if (hold is null) _externalHolds.TryRemove(stop.StopId, out _);
+        else _externalHolds[stop.StopId] = hold;
+
+        await RecordExternalAsync(stop, "hold", ExternalCancels.Describe(hold), why, ct);
+        if (hold is null) TriggerSoon();
+        return hold;
+    }
+
+    /// <summary>
+    /// Who took this order off the book (ExternalCancels.Classify): the current sitting's start from the calendar, the
+    /// market phase, and the other stop orders that left within the burst window. A burst also releases the waits it
+    /// overtook, since the first order of a halt is read as a single cancel until the second arrives.
+    /// </summary>
+    private DepartureCall ClassifyDeparture(ProtectiveStop stop, OrderSighting departed)
+    {
+        var now = DateTime.UtcNow;
+        var window = TimeSpan.FromSeconds(Math.Max(1, _options.Value.ExternalCancelBurstSeconds));
+        int others;
+        List<string> overtaken;
+        lock (_recentDepartures)
+        {
+            _recentDepartures.RemoveAll(d => now - d.Utc > window);
+            others = _recentDepartures.Count(d => d.StopId != stop.StopId);
+            overtaken = _recentDepartures.Where(d => d.StopId != stop.StopId).Select(d => d.StopId).ToList();
+            _recentDepartures.Add((now, stop.StopId));
+        }
+
+        var status = _calendar.GetStatus();
+        var sittingStart = ExternalCancels.SittingStartUtc(
+            _calendar.SessionsOn(DateOnly.FromDateTime(status.PktNow)), status.PktNow);
+        var disturbed = _marketPhase?.Current is { Phase: MarketPhase.Halted or MarketPhase.ReopenSettling };
+        var call = ExternalCancels.Classify(departed, sittingStart, disturbed, others);
+
+        if (others > 0)
+            foreach (var id in overtaken)
+                if (_externalHolds.TryGetValue(id, out var held) && held.Kind == ExternalCancelHold.Wait
+                    && now - held.SetUtc <= window && _externalHolds.TryRemove(id, out _))
+                {
+                    _logger.LogWarning("[ProtectiveStops] {StopId}: its hold is released — {Why}", id, call.Why);
+                    TriggerSoon();
+                }
+        return call;
+    }
+
+    /// <summary>Today's holds from the decision log, once a day (and after a restart).</summary>
+    private async Task RestoreExternalHoldsAsync(ITradingRepository repository, DateOnly today, CancellationToken ct)
+    {
+        if (_holdsRestoredFor == today || repository is not IRuleShadowLog log) return;
+        try
+        {
+            var since = TimeZoneInfo.ConvertTimeToUtc(today.ToDateTime(TimeOnly.MinValue), PsxTime.Zone);
+            var restored = ExternalCancels.Restore(await log.GetRuleShadowDecisionsAsync(since, ExternalCancels.Rule, ct),
+                today, DateTime.UtcNow);
+            _externalHolds.Clear();
+            foreach (var (id, hold) in restored) _externalHolds[id] = hold;
+            _holdsRestoredFor = today;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[ProtectiveStops] External-cancel holds could not be restored; none are in force.");
+        }
+    }
+
+    private async Task RecordExternalAsync(ProtectiveStop stop, string current, string decided, string detail,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var scope = _scopes.CreateScope();
+            if (scope.ServiceProvider.GetRequiredService<ITradingRepository>() is IRuleShadowLog log)
+                await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, ExternalCancels.Rule,
+                    stop.Symbol, stop.StopId, current, decided, detail), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[ProtectiveStops] The external-cancel decision could not be logged.");
+        }
+    }
+
+    /// <param name="acting">False in Shadow: the reading is computed and its order sightings kept (the two-snapshot
+    /// rule needs them), but nobody is alerted and the activity feed is not told a stop is being re-placed — it is
+    /// not.</param>
+    private async Task<int?> ReadLiveCoverageAsync(
+        ProtectiveStop stop, IReadOnlyList<RestingOrder>? resting, DateOnly today,
+        CoverageInputs? coverage, bool acting, CancellationToken ct)
+    {
+        if (coverage is null || resting is null || stop.LastPlacedSessionDate != today) return null;
+        var mine = coverage.Orders.Where(o => o.StopId == stop.StopId && o.SessionDate == today).ToList();
+        if (mine.Count == 0) return null;
+
+        var options = _options.Value;
+        var reading = ProtectiveStopDecisions.LiveCoverage(
+            stop, mine, resting, coverage.Events, coverage.SnapshotUtc, today,
+            TimeSpan.FromSeconds(Math.Max(0, options.ProtectiveStopPropagationSeconds)),
+            TimeSpan.FromSeconds(Math.Max(0, options.ProtectiveStopAbsenceConfirmSeconds)),
+            coverage.Renumbered);
+
+        // Write back only what changed: an order first missed, seen again, or now known gone.
+        var changed = new List<ProtectiveStopOrder>();
+        foreach (var s in reading.Sightings)
+        {
+            // A row already settled (released, cancelled, gone) keeps its state unless the book shows it again.
+            if (!s.Order.IsOpen && s.Presence != OrderPresence.Resting) continue;
+            var updated = s.Presence switch
+            {
+                OrderPresence.Resting => s.Order with { State = "resting", FirstAbsentUtc = null, LastSeenUtc = coverage.SnapshotUtc },
+                OrderPresence.AbsentOnce => s.Order with { FirstAbsentUtc = s.Order.FirstAbsentUtc ?? coverage.SnapshotUtc },
+                OrderPresence.Cancelled => s.Order with { State = "cancelled" },
+                OrderPresence.Filled => s.Order with { State = "filled" },
+                OrderPresence.Gone => s.Order with { State = "gone" },
+                _ => s.Order
+            };
+            if (updated != s.Order) changed.Add(updated);
+        }
+
+        foreach (var departed in reading.Departed)
+        {
+            var call = ClassifyDeparture(stop, departed);
+            if (!acting)
+            {
+                _logger.LogWarning(
+                    "[ProtectiveStops][Shadow] {StopId} ({Symbol}): its order {OrderNo} left the book — {Why}",
+                    stop.StopId, stop.Symbol, departed.Order.OrderNo, departed.Reason);
+                // What the external-cancel rule would have done, for the trial's decision log.
+                await RecordExternalAsync(stop, "re-place now (live coverage in Shadow)",
+                    call.Cause == DepartureCause.Owner ? $"hold {_options.Value.ExternalCancelHoldMinutes} min" : "re-place now",
+                    $"{(call.Cause == DepartureCause.Owner ? "The owner's cancel" : "The venue's")}: {call.Why}. {departed.Reason}", ct);
+                continue;
+            }
+
+            if (call.Cause == DepartureCause.Owner)
+            {
+                var hold = await SetExternalHoldAsync(stop, ExternalCancelHold.Wait, $"{call.Why}. {departed.Reason}", ct);
+                var back = PsxTime.Now(hold!.UntilUtc);
+                _logger.LogWarning(
+                    "[ProtectiveStops] {StopId} ({Symbol}): its order {OrderNo} was cancelled OUTSIDE Stockji — {Why} "
+                    + "Kept off until {Back:HH:mm} PKT so a sale by hand can go through.",
+                    stop.StopId, stop.Symbol, departed.Order.OrderNo, call.Why, back);
+                _activity?.Warn("Stops",
+                    $"{stop.Symbol}: the stop was cancelled outside Stockji — back at {back:HH:mm}",
+                    departed.Reason, symbol: stop.Symbol);
+                await AlertOnceAsync(stop, $"external-cancel:{departed.Order.OrderNo}", today,
+                    $"🛡️ **Stop cancelled outside Stockji — {stop.Symbol}**\n"
+                    + $"• Order {departed.Order.OrderNo} for {departed.Order.Quantity:N0} share(s) at {stop.StopTrigger:0.##} "
+                    + "was cancelled, not by Stockji, a halt or the break\n"
+                    + $"• It comes back at about {back:HH:mm} PKT for what you still hold\n"
+                    + "_Under the holding's Stops: Put it back now, Keep it off today, or Disarm._");
+                continue;
+            }
+
+            _logger.LogWarning(
+                "[ProtectiveStops] {StopId} ({Symbol}): its order {OrderNo} for {Qty} share(s) LEFT THE BOOK mid-session "
+                + "— {Why} It no longer protects anything, so the stop is re-placed for what it covered.",
+                stop.StopId, stop.Symbol, departed.Order.OrderNo, departed.Order.Quantity, departed.Reason);
+            _activity?.Warn("Stops",
+                $"{stop.Symbol}: the stop order {departed.Order.OrderNo} left the book — re-placing it",
+                departed.Reason, symbol: stop.Symbol);
+            await AlertOnceAsync(stop, "left-book", today,
+                $"🛡️ **Stop order gone — {stop.Symbol}**\n"
+                + $"• Order {departed.Order.OrderNo} for {departed.Order.Quantity:N0} share(s) at "
+                + $"{stop.StopTrigger:0.##} is no longer at the broker\n"
+                + $"• {departed.Reason}\n"
+                + $"• Not your cancel: {call.Why}\n"
+                + "_It is being placed again; you will hear if that fails._");
+        }
+
+        try { await coverage.Ledger.UpdateProtectiveStopOrdersAsync(changed, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The reading is still right for this pass; only the "first missed" time is lost, which can delay a
+            // re-place by one confirmation period and never cause one.
+            _logger.LogWarning(ex, "[ProtectiveStops] {StopId}: order sightings could not be saved.", stop.StopId);
+        }
+
+        return reading.Covered;
     }
 
     /// <summary>
@@ -1191,14 +1847,39 @@ public sealed class ProtectiveStopWorker
         IReadOnlyList<ProtectiveStop> allStops,
         IReadOnlyList<RestingOrder>? resting,
         HashSet<string> retiredThisPass,
-        CancellationToken ct)
+        CancellationToken ct,
+        int coveredBefore = 0,
+        IProtectiveStopOrderLedger? ledger = null)
     {
+        // Protective stops set to Alert or Ask (owner, 2026-11-30): nothing goes to the broker. The local backstop is
+        // the watcher, and the monitor tells the owner, or asks, at its trigger instead of selling
+        // (ProtectiveStopTriggerHandler). Reported as unprotected, because at the broker it is.
+        if (ProtectiveStopActionSetting.Of(_stopAction) is not ProtectiveStopAction.Place and var watchOnly)
+        {
+            await ArmBackstopAsync(repository, stop, decision.Quantity, ct);
+            var how = watchOnly == ProtectiveStopAction.Alert ? "Alert me" : "Ask me";
+            MarkUnprotected(stop, $"protective stops are set to {how}: watched here, nothing at the broker");
+            if (MarkAlerted(stop, "watch-only", today))
+            {
+                _logger.LogWarning(
+                    "[ProtectiveStops] {StopId} ({Symbol}): stops are set to {How}, so nothing is placed at the broker; "
+                    + "the price is watched here at {Trigger} for {Qty} share(s).",
+                    stop.StopId, stop.Symbol, how, stop.StopTrigger, decision.Quantity);
+                _activity?.Info("Stops",
+                    $"{stop.Symbol}: watched at {stop.StopTrigger:0.##}, nothing at the broker ({how})",
+                    "At the stop you are told, or asked, instead of the shares being sold. This works only while the "
+                    + "agent runs.", symbol: stop.Symbol);
+            }
+            return;
+        }
+
         // The broker last refused on TIMING — typically a board that is not accepting orders — so
         // attempting now would collect the identical refusal. The stop's intent is untouched and the
         // position is no less covered than it was a second ago; this only stops the worker from arguing
         // with a broker that has already said "not yet".
         if (DateTime.UtcNow < _placementsBlockedUntilUtc)
         {
+            MarkUnprotected(stop, "waiting out the broker's refusal on timing");
             var waitFor = _placementsBlockedUntilUtc - DateTime.UtcNow;
             _logger.LogInformation(
                 "[ProtectiveStops] {StopId} ({Symbol}): holding off — the broker refused the last "
@@ -1225,6 +1906,7 @@ public sealed class ProtectiveStopWorker
         if (_rejectedStopBackoff.TryGetValue(placementKey, out var rejected)
             && DateTime.UtcNow < rejected.UntilUtc)
         {
+            MarkUnprotected(stop, "waiting out the broker's refusal of this stop");
             var waitFor = rejected.UntilUtc - DateTime.UtcNow;
             _logger.LogInformation(
                 "[ProtectiveStops] {StopId} ({Symbol}): holding off — the broker refused this exact "
@@ -1254,6 +1936,7 @@ public sealed class ProtectiveStopWorker
             groups, key, new ApprovalContext(null, "protective-stop", stop.OperatorOriginated));
         if (!approval.MayProceed)
         {
+            MarkUnprotected(stop, "not authorised: " + approval.Reason);
             _logger.LogWarning(
                 "[ProtectiveStops] {StopId} ({Symbol}) needs a stop placed but was NOT authorised: "
                 + "{Reason}. The position is UNPROTECTED at the broker.",
@@ -1324,8 +2007,20 @@ public sealed class ProtectiveStopWorker
                     + "were submitted — the rest of the position is not covered by this order.",
                     stop.StopId, stop.Symbol, decision.Quantity, actuallyPlaced);
 
-            await repository.RecordProtectiveStopPlacementAsync(
-                stop.StopId, today, actuallyPlaced, order.OrderId, ct);
+            // With the order ledger, coverage becomes what still covered before this order plus what it placed —
+            // never the old running total plus it, which would count an order that already left the book (the
+            // reason for this placement) alongside the one replacing it. Without the ledger, as before.
+            if (ledger is not null)
+                await ledger.RecordProtectiveStopOrderAsync(
+                    new ProtectiveStopOrder(stop.StopId, today,
+                        string.IsNullOrWhiteSpace(order.OrderId) ? null : order.OrderId.Trim(),
+                        actuallyPlaced, DateTime.UtcNow),
+                    coveredBefore + actuallyPlaced, ct);
+            else
+                await repository.RecordProtectiveStopPlacementAsync(
+                    stop.StopId, today, actuallyPlaced, order.OrderId, ct);
+            _realerted.Remove(stop.StopId);
+            MarkProtected(stop);
             // The ORDER NUMBER belongs in this line. At AHL a stop is assigned a short
             // connection-scoped number whose whole uniqueness is a sequence read at login, and a
             // sequence read pre-open is not the account's — so a reused number is a real event, and
@@ -1443,7 +2138,8 @@ public sealed class ProtectiveStopWorker
                 order?.Message ?? result.Reason, symbol: stop.Symbol);
         }
 
-        await AlertOnceAsync(stop, "placement-failed", today,
+        MarkUnprotected(stop, "refused by the broker: " + (order?.Message ?? result.Reason));
+        await AlertWhileUnprotectedAsync(stop, "placement-failed", today,
             $"🛡️ **Stop rejected by the broker — {stop.Symbol}**\n"
             + $"• SELL {decision.Quantity:N0} {stop.Symbol} at {stop.StopTrigger:0.##} was refused\n"
             + $"• {order?.Message ?? result.Reason}\n"
@@ -1709,6 +2405,7 @@ public sealed class ProtectiveStopWorker
         // The order is gone, so the record of it must go too — otherwise the recurring pass believes
         // the position is still covered this session and never re-places.
         await repository.ClearProtectiveStopPlacementAsync(decision.StopId!, ct);
+        await MarkOwnCancelAsync(repository, decision.StopId!, orderNo, "released", ct);
 
         _activity?.Warn("Stops",
             $"{symbol}: protective stop stood down so a reducing SELL could go through",
@@ -1953,6 +2650,8 @@ public sealed class ProtectiveStopWorker
         var limit = stranded.Price ?? stop.StopLimit;
         var remaining = stranded.Quantity;
 
+        if (await QueueAtLowerLockAsync(repository, stop, orderNo, limit, remaining, held, today, ct)) return true;
+
         if (!stop.SellAtMarketIfMissed)
         {
             _logger.LogWarning(
@@ -2029,6 +2728,10 @@ public sealed class ProtectiveStopWorker
             _strandedSince.TryRemove(stop.StopId, out _);
             return true;
         }
+
+        // Ours, and deliberate: recorded so live coverage neither reports it as a stop that "left the book" nor
+        // re-places a stop over a price it has already fallen through. See ProtectiveStopOrder.State "stranded".
+        await MarkOwnCancelAsync(repository, stop.StopId, orderNo, "stranded", ct);
 
         // What the stranded order still had to sell, never more than is held: a part-filled stop has
         // already sold some, and the book reports what REMAINS.
@@ -2130,6 +2833,41 @@ public sealed class ProtectiveStopWorker
         }
 
         return _alerted.Add($"{stop.StopId}:{reasonKey}");
+    }
+
+    /// <summary>When each stop was last told "still not placed", for <see cref="AlertWhileUnprotectedAsync"/>.</summary>
+    private readonly Dictionary<string, DateTime> _realerted = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// An alert that repeats while the condition lasts: at once, then every
+    /// <see cref="TradingAgentOptions.ProtectiveStopRealertMinutes"/> until the stop is placed (which clears it).
+    ///
+    /// <para>
+    /// Once a session was the rule for every stop alert, so that a channel does not become noise. For "the broker
+    /// refused this stop" that was the wrong trade: one message at 09:40 and silence for six hours reads as "it
+    /// sorted itself out", while the position stayed bare. A refusal that persists is news again, at a pace a
+    /// person can act on. 0 restores once a session.
+    /// </para>
+    /// </summary>
+    private async Task AlertWhileUnprotectedAsync(ProtectiveStop stop, string reasonKey, DateOnly today, string message)
+    {
+        var minutes = _options.Value.ProtectiveStopRealertMinutes;
+        if (minutes <= 0 || _notifier is null)
+        {
+            await AlertOnceAsync(stop, reasonKey, today, message);
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if (_realerted.TryGetValue(stop.StopId, out var last) && now - last < TimeSpan.FromMinutes(minutes)) return;
+        _realerted[stop.StopId] = now;
+        MarkAlerted(stop, reasonKey, today);
+
+        try { await _notifier.NotifyAsync(message, TradingTopics.Stop(reasonKey)); }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[ProtectiveStops] Could not deliver the alert for {StopId}.", stop.StopId);
+        }
     }
 
     private async Task AlertOnceAsync(ProtectiveStop stop, string reasonKey, DateOnly today, string message)

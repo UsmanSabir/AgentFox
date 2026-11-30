@@ -28,6 +28,17 @@ public interface IBrokerAdapter
 /// supports (see <c>AhkBrowserBrokerAdapter</c> below and premium's <c>AhlBrokerAdapter</c>), so a
 /// consumer can take it as a required dependency rather than probing for one.
 /// </summary>
+/// <summary>
+/// Optional: an adapter that cannot rest a stop order at the broker says so (Foundation, 2026-11-28: no stop order
+/// has ever been placed on it, so its client refuses them). Protection on such an account is the agent's own backstop,
+/// which works only while the agent runs, and the dashboard says that. An adapter without this interface is assumed to
+/// support native stops.
+/// </summary>
+public interface IBrokerNativeStopSupport
+{
+    bool NativeStopsSupported { get; }
+}
+
 public interface IBrokerOrderCanceller
 {
     Task<BrokerCancellationResult> CancelOrderAsync(string orderNo, CancellationToken ct = default);

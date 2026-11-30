@@ -1,4 +1,6 @@
+using TradingAgent.Market;
 using TradingAgent.Tools;
+using TradingAgent.Watchlist;
 namespace AgentFox.ChannelTests.Simulation;
 
 /// <summary>
@@ -112,28 +114,206 @@ public sealed class ProtectionScenarioTests
     }
 
     /// <summary>
-    /// KNOWN GAP (audit B6). Inverted by plan step 3: coverage must come from the live book, so the
-    /// reopen pass sees the cancelled stop and places it again.
+    /// Was <c>KnownGap_AStopCancelledByAHaltIsNotPlacedAgainTheSameSession</c> (audit B6), asserting the position had
+    /// no native stop after the reopen because the ledger said "already placed today". Flipped by plan step 3:
+    /// coverage is read from the book order by order, so the cancelled stop is placed again — once, and counted once.
     /// </summary>
     [TestMethod]
-    public async Task KnownGap_AStopCancelledByAHaltIsNotPlacedAgainTheSameSession()
+    public async Task AStopCancelledByAHaltIsPlacedAgainAfterTheReopen()
     {
         using var h = new ProtectionHarness(0m, Symbol);
         var stop = await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
         await h.RunPassAsync();
-        Assert.AreEqual(1, h.Broker.RestingSells(Symbol).Count);
+        var morning = h.Broker.RestingSells(Symbol).Single();
+
+        h.Broker.Halt();
+        h.Broker.Reopen();
+        await h.RunPassAsync();
+        await h.RunPassAsync();   // and a later pass does not add a second
+
+        var resting = h.Broker.RestingSells(Symbol).Single();
+        Assert.AreNotEqual(morning.OrderNo, resting.OrderNo);
+        Assert.AreEqual(100, resting.Remaining);
+        Assert.AreEqual(2, h.Broker.PlacementCalls);
+        Assert.AreEqual(100, (await h.ReloadAsync(stop.StopId)).PlacedQuantity,
+            "the cancelled order no longer counts; only the replacement does");
+        Assert.IsTrue(h.Notifier.Sent.Any(s => s.Topic?.EndsWith("left-book") == true),
+            "the owner hears that the stop order disappeared");
+    }
+
+    /// <summary>
+    /// Was <c>KnownGap_ARefusalDuringTheHaltDelaysTheRePlaceAfterTheReopen</c>, asserting that a placement refused during
+    /// the halt started a backoff that held the re-place back after the reopen. Flipped by plan step 5: the worker
+    /// follows the detected market phase, attempts nothing while halted, and the first pass after the reopen places.
+    /// </summary>
+    [TestMethod]
+    public async Task AStopIsRePlacedOnTheFirstPassAfterTheReopen_TheHaltSpentNoBackoff()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+
+        h.Broker.Halt();
+        await h.RunPassAsync();
+        Assert.AreEqual(MarketPhase.Halted, h.MarketState.Current.Phase);
+        Assert.AreEqual(1, h.Broker.PlacementCalls, "nothing attempted while halted");
+
+        h.Broker.Reopen();
+        await h.RunPassAsync();
+
+        Assert.AreEqual(MarketPhase.ReopenSettling, h.MarketState.Current.Phase);
+        Assert.AreEqual(100, h.Broker.RestingSells(Symbol).Single().Remaining);
+        Assert.IsTrue(h.Notifier.Sent.Any(s => s.Topic == "trading.market.halt"));
+        Assert.IsTrue(h.Notifier.Sent.Any(s => s.Topic == "trading.market.reopen"));
+    }
+
+    /// <summary>Owner Q2a: a stop the price already fell through would trigger the instant it rested; it waits.</summary>
+    [TestMethod]
+    public async Task AfterTheReopenAStopThePriceAlreadyFellThroughWaitsOutTheSettlingMinutes()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+
+        h.Broker.Halt();
+        await h.RunPassAsync();
+        h.Broker.Quote(Symbol, 215m);   // reopens below the 220 trigger, above the 209 catastrophic level
+        h.Broker.Reopen();
+        await h.RunPassAsync();
+
+        Assert.AreEqual(0, h.Broker.RestingSells(Symbol).Count);
+        Assert.AreEqual(1, h.Broker.PlacementCalls);
+    }
+
+    [TestMethod]
+    public async Task AfterTheReopenAStopBelowTheCatastrophicLevelIsPlacedAtOnce()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+
+        h.Broker.Halt();
+        await h.RunPassAsync();
+        h.Broker.Quote(Symbol, 205m);   // below 220 × 0.95 = 209
+        h.Broker.Reopen();
+        await h.RunPassAsync();
+
+        Assert.AreEqual(2, h.Broker.PlacementCalls, "the catastrophic level overrides the settling hold");
+    }
+
+    /// <summary>The rollout's Shadow for halts: the worker keeps trying as before, and the log records it would not have.</summary>
+    [TestMethod]
+    public async Task InShadow_HaltsAreDetectedAndLogged_ButNothingIsGatedOrAlerted()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        h.Options.MarketHaltHandling = TradingAgent.Config.RuleRollout.Shadow;
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+
+        h.Broker.Halt();
+        await h.RunPassAsync();
+
+        Assert.AreEqual(MarketPhase.Halted, h.MarketState.Current.Phase, "detected");
+        Assert.IsFalse(h.Notifier.Sent.Any(s => s.Topic?.StartsWith("trading.market") == true), "nobody alerted");
+        var log = await h.Repository.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddHours(-1), "market.halt-handling");
+        Assert.IsTrue(log.Any(r => r.ShadowDecision == "Halted"), "the transition is in the decision log");
+        Assert.IsTrue(log.Any(r => r.ShadowDecision == "Skip passes until the reopen"), "and what the worker would not have done");
+    }
+
+    /// <summary>
+    /// The rollout's Shadow: the halt-cancelled stop is NOT re-placed (the old rule still acts), the owner is NOT
+    /// alerted, and the decision log records that live coverage would have placed it — the evidence the owner reviews
+    /// before switching it On.
+    /// </summary>
+    [TestMethod]
+    public async Task InShadow_TheOldRuleActs_AndTheDecisionLogRecordsWhatLiveCoverageWouldHaveDone()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        h.Options.ProtectiveStopLiveCoverage = TradingAgent.Config.RuleRollout.Shadow;
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
 
         h.Broker.Halt();
         h.Broker.Reopen();
         await h.RunPassAsync();
 
-        Assert.AreEqual(0, h.Broker.RestingSells(Symbol).Count,
-            "GAP: the position has no native stop after the reopen");
-        Assert.AreEqual(1, h.Broker.PlacementCalls);
-        Assert.AreEqual(h.Today, (await h.ReloadAsync(stop.StopId)).LastPlacedSessionDate,
-            "the ledger still says today's stop is placed");
-        Assert.IsTrue(h.Log.Lines.Any(l => l.Contains("Already placed for")),
-            "skipped on the ledger's word, not the book's");
+        Assert.AreEqual(0, h.Broker.RestingSells(Symbol).Count, "Shadow acts on nothing");
+        Assert.IsFalse(h.Notifier.Sent.Any(s => s.Topic?.EndsWith("left-book") == true), "and alerts nobody");
+        var log = await h.Repository.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddHours(-1), "protective-stop.live-coverage");
+        var row = log.Single();
+        Assert.AreEqual("protective-stop.live-coverage", row.Rule);
+        Assert.AreEqual("Skip", row.CurrentDecision);
+        Assert.AreEqual("Place 100", row.ShadowDecision);
+        StringAssert.Contains(row.Detail, "left the book");
+
+        // And what the external-cancel rule would have made of it (2026-11-29): the venue's, re-placed at once.
+        var external = (await h.Repository.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddHours(-1), ExternalCancels.Rule)).Single();
+        Assert.AreEqual("re-place now", external.ShadowDecision);
+    }
+
+    [TestMethod]
+    public async Task InShadow_AgreementIsNotLogged()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        h.Options.ProtectiveStopLiveCoverage = TradingAgent.Config.RuleRollout.Shadow;
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+
+        await h.RunPassAsync();
+        await h.RunPassAsync();
+
+        Assert.AreEqual(0, (await h.Repository.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddHours(-1))).Count);
+    }
+
+    [TestMethod]
+    public void TheProductDefaultIsShadowUntilTheOwnerSwitchesItOn()
+    {
+        Assert.AreEqual(TradingAgent.Config.RuleRollout.Shadow,
+            new TradingAgent.Config.TradingAgentOptions().ProtectiveStopLiveCoverage);
+    }
+
+    // ── Scenario 4 and 5 (plan step 10): part fills and outside sales ───────────
+
+    /// <summary>
+    /// A stop that triggered and part-filled is still working on its remainder. Custody alone cannot tell it from an
+    /// outside sale; the book's remaining quantity can, and nothing may cancel the remainder of a stop that is selling.
+    /// </summary>
+    [TestMethod]
+    public async Task AStopThatPartFilledKeepsItsRemainderWorking()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        h.Options.ProtectiveStopMissedGraceSeconds = 3600;   // not under test: the stranded-limit market sale
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+
+        h.Broker.Trade(Symbol, 217m);                                   // triggers; the 217.80 limit rests above 217
+        h.Broker.PartialFill(h.Broker.RestingSells(Symbol).Single().OrderNo, 60);
+        await h.RunPassAsync();
+        await h.RunPassAsync();
+
+        var remainder = h.Broker.RestingSells(Symbol).Single();
+        Assert.AreEqual(40, remainder.Remaining);
+        Assert.AreEqual(40, h.Broker.Custody(Symbol));
+        Assert.AreEqual(1, h.Broker.PlacementCalls, "nothing cancelled, nothing re-placed");
+    }
+
+    /// <summary>
+    /// The owner cancels the stop in the broker's own app and sells 60 of 100 there. The stop comes back for the 40
+    /// still held — never for the 100 it used to cover.
+    /// </summary>
+    [TestMethod]
+    public async Task AfterAnOutsideSaleTheStopComesBackForWhatIsLeft_NeverMore()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+
+        await h.Broker.CancelOrderAsync(h.Broker.RestingSells(Symbol).Single().OrderNo);
+        h.Broker.SetHolding(Symbol, 40, 230m);
+        await h.RunPassAsync();
+
+        var resting = h.Broker.RestingSells(Symbol).Single();
+        Assert.AreEqual(40, resting.Remaining);
+        Assert.IsTrue(h.Broker.RestingSells(Symbol).Sum(o => o.Remaining) <= h.Broker.Custody(Symbol));
     }
 
     // ── Step 6: new accounts trade in ApprovalRequired ─────────────────────────
@@ -220,6 +400,42 @@ public sealed class ProtectionScenarioTests
     {
         var choice = TradingAgent.TradingModeChoices.All.Single(c => c.Mode == "ApprovalRequired");
         StringAssert.Contains(choice.Description, "except protective stops");
+    }
+
+    [TestMethod]
+    public async Task AStopCancelledAtTheBrokersOwnAppIsPlacedAgain()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+
+        await h.Broker.CancelOrderAsync(h.Broker.RestingSells(Symbol).Single().OrderNo);
+        await h.RunPassAsync();
+
+        Assert.AreEqual(1, h.Broker.RestingSells(Symbol).Count);
+        Assert.AreEqual(2, h.Broker.PlacementCalls);
+    }
+
+    /// <summary>
+    /// An order that is simply not listed — no cancel, no trade on record — is not believed gone on one read: a book
+    /// read that omitted a live order looks exactly like this, and believing it places a second stop.
+    /// </summary>
+    [TestMethod]
+    public async Task AnOrderMissingWithNoRecordIsReplacedOnlyWhenALaterSnapshotConfirmsIt()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        h.Options.ProtectiveStopPropagationSeconds = 0;
+        h.Options.ProtectiveStopAbsenceConfirmSeconds = 0;
+        await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+        h.Broker.VanishWithoutTrace(h.Broker.RestingSells(Symbol).Single().OrderNo);
+
+        await h.RunPassAsync();
+        Assert.AreEqual(1, h.Broker.PlacementCalls, "one read is not proof");
+
+        await h.RunPassAsync();
+        Assert.AreEqual(2, h.Broker.PlacementCalls, "a second snapshot confirms it");
+        Assert.AreEqual(1, h.Broker.RestingSells(Symbol).Count);
     }
 
     /// <summary>

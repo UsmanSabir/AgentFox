@@ -270,6 +270,34 @@ public sealed class TradingAgentRuntime
         services.AddSingleton<PriceAlertWorker>();
         services.AddHostedService(sp => sp.GetRequiredService<PriceAlertWorker>());
         services.AddHostedService<TakeProfitRetryWorker>();
+        // The dead-man (plan step 7): the health report behind GET /api/trading/health, and the heartbeat that pushes it
+        // to the fleet watchdog (off unless Watchdog.HeartbeatUrl is set).
+        services.AddSingleton<TradingAgent.Observability.TradingHealthReporter>();
+        services.AddHostedService<TradingAgent.Observability.TradingHeartbeatSender>();
+        // Daily loss limit (plan step 8): switches entries off past the limit, back on at the next session.
+        // The per-account switch for the protection UI, alerts and proposals (off by default; ProtectionFeatures).
+        services.AddSingleton<ProtectionFeatures>();
+        // What a protective stop does at its trigger (Place / Alert / Ask), and the handler that alerts or asks for it.
+        services.AddSingleton<ProtectiveStopActionSetting>();
+        services.AddSingleton<TradingAgent.Watchlist.ProtectiveStopTriggerHandler>();
+        services.AddSingleton<TradingAgent.Risk.DailyLossGuard>();
+        services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Risk.DailyLossGuard>());
+        // Position-plan exit rules (plan step 10): proposal-only unless the user opts in to Act.
+        services.AddSingleton<TradingAgent.Watchlist.ExitRuleWorker>();
+        services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.ExitRuleWorker>());
+        services.AddSingleton<TradingAgent.Watchlist.ProtectionCoverageWatch>();
+        services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.ProtectionCoverageWatch>());
+        services.AddSingleton<TradingAgent.Watchlist.PositionModeWorker>();
+        services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Watchlist.PositionModeWorker>());
+
+        // Halt detection (plan step 5). One instance, read by the stop worker and the armed-order monitor through
+        // IMarketPhase; Shadow by default (TradingAgentOptions.MarketHaltHandling).
+        services.AddSingleton<IIndexMoveSource, PsxIndexMoveSource>();
+        services.AddSingleton<IAnalyticsMarketState, AhlAnalyticsMarketState>();
+        services.AddSingleton<MarketStateService>();
+        services.AddSingleton<IMarketPhase>(sp => sp.GetRequiredService<MarketStateService>());
+        services.AddHostedService(sp => sp.GetRequiredService<MarketStateService>());
+
         // Singleton AND hosted service, so the arm endpoint can kick an immediate baseline capture on
         // the same instance the timer drives.
         services.AddSingleton<ProtectiveStopWorker>();
