@@ -109,6 +109,7 @@ internal sealed class ProtectionHarness : IDisposable
 
     public MarketStateService MarketState { get; }
     public ApprovalGate Approvals => _approvals;
+    public TradingPolicyProvider Policy => _policy;
     private readonly CompositeLiveQuoteSource _quotes;
 
     public DateOnly Today => DateOnly.FromDateTime(Calendar.GetStatus().PktNow);
