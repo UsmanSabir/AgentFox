@@ -184,6 +184,74 @@ public sealed class ProtectiveStopActionTests
         return report.Holdings.Single(x => x.Symbol == Symbol);
     }
 
+    // ── The phone: told, and executed through core's one proposal path ───────
+
+    private sealed class RecordingAskObserver : IProtectiveStopAskObserver
+    {
+        public readonly List<ProtectiveStopAsk> Asks = [];
+        public void OnAsked(ProtectiveStopAsk ask) => Asks.Add(ask);
+    }
+
+    [TestMethod]
+    public async Task Ask_TellsItsObservers_TheExactSaleAndItsDeadline()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        h.Options.ProtectiveStopAction = ProtectiveStopAction.Ask;
+        var stop = await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+        var observer = new RecordingAskObserver();
+        var handler = new ProtectiveStopTriggerHandler(h.Repository, h.Policy, Microsoft.Extensions.Options.Options.Create(h.Options),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ProtectiveStopTriggerHandler>.Instance, h.Notifier, null, [observer]);
+        var now = DateTime.UtcNow;
+
+        await handler.HandleAsync(await BackstopAsync(h, stop.StopId), 219m, ProtectiveStopAction.Ask, now);
+
+        var ask = observer.Asks.Single();
+        var proposal = (await h.Repository.GetOpenProposalsAsync()).Single();
+        Assert.AreEqual((proposal.ProposalId, stop.StopId, Symbol, 100, (decimal?)217.80m, false),
+            (ask.ProposalId, ask.StopId, ask.Symbol, ask.Quantity, ask.LimitPrice, ask.AtMarket));
+        Assert.AreEqual(now.AddMinutes(15), ask.DeadlineUtc);
+    }
+
+    [TestMethod]
+    public async Task AnApprovedAskSells_AndALapsedOneIsRefused()
+    {
+        using var h = new ProtectionHarness(0m, Symbol);
+        h.Options.ProtectiveStopAction = ProtectiveStopAction.Ask;
+        var stop = await h.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await h.RunPassAsync();
+        var backstop = await BackstopAsync(h, stop.StopId);
+
+        await h.StopTriggers.HandleAsync(backstop, 219m, ProtectiveStopAction.Ask, DateTime.UtcNow);
+        var proposal = (await h.Repository.GetOpenProposalsAsync()).Single();
+        var approved = await TradingAgent.TradingCoreEndpoints.ExecuteProposalAsync(Services(h), proposal.ProposalId, "owner",
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, CancellationToken.None);
+        Assert.IsTrue(approved.Accepted, approved.Message);
+        Assert.AreEqual(("executed", 1), (approved.Status, h.Broker.PlacementCalls), "the sale reached the broker");
+
+        using var later = new ProtectionHarness(0m, Symbol);
+        later.Options.ProtectiveStopAction = ProtectiveStopAction.Ask;
+        var lateStop = await later.ProtectHoldingAsync(Symbol, 100, 230m, trigger: 220m, limit: 217.80m);
+        await later.RunPassAsync();
+        await later.StopTriggers.HandleAsync(await BackstopAsync(later, lateStop.StopId), 219m, ProtectiveStopAction.Ask,
+            DateTime.UtcNow.AddMinutes(-16));   // asked 16 minutes ago: its 15 have passed
+        var lapsed = await TradingAgent.TradingCoreEndpoints.ExecuteProposalAsync(Services(later),
+            (await later.Repository.GetOpenProposalsAsync()).Single().ProposalId, "owner",
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, CancellationToken.None);
+        Assert.IsFalse(lapsed.Accepted);
+        Assert.AreEqual(("already_resolved", "expired", 0), (lapsed.Code, lapsed.Status, later.Broker.PlacementCalls));
+    }
+
+    private static IServiceProvider Services(ProtectionHarness h)
+    {
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<TradingAgent.Persistence.ITradingRepository>(services, h.Repository);
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, h.Manager);
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, h.Policy);
+        Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, h.Approvals);
+        return Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services);
+    }
+
     private static async Task<ArmedOrder> BackstopAsync(ProtectionHarness h, string stopId) =>
         (await h.Repository.GetArmedOrdersAsync(armedOnly: true)).Single(o => o.ProtectiveStopId == stopId);
 }

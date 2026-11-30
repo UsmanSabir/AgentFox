@@ -39,8 +39,11 @@ public sealed class ProtectiveStopTriggerHandler(
     IOptions<TradingAgentOptions> options,
     ILogger<ProtectiveStopTriggerHandler> logger,
     IUserNotifier? notifier = null,
-    TradingActivityLog? activity = null)
+    TradingActivityLog? activity = null,
+    IEnumerable<IProtectiveStopAskObserver>? observers = null)
 {
+    private readonly IProtectiveStopAskObserver[] _observers = observers?.ToArray() ?? [];
+
     private readonly object _gate = new();
     private readonly Dictionary<string, DateOnly> _saidOn = new(StringComparer.Ordinal);
     private readonly List<PendingAsk> _asks = [];
@@ -124,6 +127,15 @@ public sealed class ProtectiveStopTriggerHandler(
             _asks.Add(new PendingAsk(proposalId, symbol, deadline));
         }
 
+        // Told to anyone listening (premium pushes it to the owner's phone, where it can be approved). Never waits on them
+        // and never fails the ask: the proposal is filed, which is what the owner approves.
+        var ask = new ProtectiveStopAsk(proposalId, stopId, symbol, quantity, limit, market, level, price, nowUtc, deadline);
+        foreach (var observer in _observers)
+        {
+            try { observer.OnAsked(ask); }
+            catch (Exception ex) { logger.LogWarning(ex, "[ProtectiveStops] A stop-ask observer failed; the proposal stands."); }
+        }
+
         var what = market ? "at market" : $"at {limit?.ToString("0.##", CultureInfo.InvariantCulture)}";
         var until = PsxTime.Now(deadline).ToString("HH:mm", CultureInfo.InvariantCulture);
         logger.LogWarning("[ProtectiveStops] {StopId} ({Symbol}) reached its stop at {Price}; proposal {ProposalId} asks to "
@@ -190,4 +202,18 @@ public sealed class ProtectiveStopTriggerHandler(
         try { await notifier.NotifyAsync(message, topic); }
         catch (Exception ex) { logger.LogWarning(ex, "[ProtectiveStops] The trigger message could not be delivered."); }
     }
+}
+
+/// <summary>A stop set to Ask me reached its level and filed the sale to approve (<see cref="ProtectiveStopTriggerHandler"/>).</summary>
+/// <param name="LimitPrice">The sale's limit, or null for a sale at market.</param>
+public sealed record ProtectiveStopAsk(string ProposalId, string StopId, string Symbol, int Quantity, decimal? LimitPrice,
+    bool AtMarket, decimal? TriggerPrice, decimal? ObservedPrice, DateTime CreatedUtc, DateTime DeadlineUtc);
+
+/// <summary>
+/// Told when a stop files an ask (an edition pushes it to the owner's phone). Synchronous and must not block: the trigger path
+/// calls it inline. A failure is logged and changes nothing.
+/// </summary>
+public interface IProtectiveStopAskObserver
+{
+    void OnAsked(ProtectiveStopAsk ask);
 }
