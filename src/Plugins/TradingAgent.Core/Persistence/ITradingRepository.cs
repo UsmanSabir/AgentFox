@@ -743,6 +743,15 @@ public interface ITradingRepository
         string stopId,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// Sets an ACTIVE stop's "sell at market if missed" (gap review GAP 1, owner 2026-11-30) on the row only: the order resting
+    /// at the broker is a stop-limit until it strands and is not touched, so nothing is cancelled or replaced. The stop's
+    /// local backstop, when it is still armed (not mid-fire), takes the matching order type in the same transaction, since it
+    /// copied the setting when it was armed. False when no active stop has that id.
+    /// </summary>
+    Task<bool> SetProtectiveStopMarketIfMissedAsync(string stopId, bool enabled, CancellationToken ct = default) =>
+        Task.FromResult(false);
+
     /// <summary>Links (or unlinks) the locally-armed SELL that covers the gaps the native stop cannot.</summary>
     Task<bool> SetProtectiveStopBackstopAsync(
         string stopId,

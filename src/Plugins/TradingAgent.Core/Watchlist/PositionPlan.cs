@@ -37,6 +37,13 @@ public sealed record PositionPlan
     public decimal? StopLimitOffsetPct { get; init; }
 
     /// <summary>
+    /// The default "sell at market if missed" for a NEW stop on this stock (gap review GAP 2, owner 2026-11-30): set once per
+    /// stock instead of per stop. Null is not set (off). It never changes a stop that already exists; a request that says
+    /// otherwise wins over it.
+    /// </summary>
+    public bool? SellAtMarketIfMissed { get; init; }
+
+    /// <summary>
     /// The price below which the reopen hold no longer applies and a breached stop or backstop acts at once. Null = the
     /// stop's trigger × (1 − <c>ProtectiveStopCatastrophicPercent</c>), the owner's "trigger × 0.95".
     /// </summary>
@@ -80,6 +87,9 @@ public sealed record PositionPlan
 
 public static class PositionPlans
 {
+    /// <summary>A new stop's "sell at market if missed": the request's own choice, else the stock's plan default (GAP 2), else off.</summary>
+    public static bool MarketIfMissed(bool? requested, PositionPlan? plan) => requested ?? plan?.SellAtMarketIfMissed ?? false;
+
     public static readonly IReadOnlyList<string> Modes = [PositionModes.Trade, PositionModes.Investment];
 
     /// <summary>Every problem with a plan, in words; empty when it may be saved.</summary>

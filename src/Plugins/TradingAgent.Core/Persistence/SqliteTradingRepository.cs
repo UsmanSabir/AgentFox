@@ -3530,6 +3530,60 @@ public sealed partial class SqliteTradingRepository : ITradingRepository, IAutom
         return stops;
     }
 
+    public async Task<bool> SetProtectiveStopMarketIfMissedAsync(string stopId, bool enabled, CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+        await using var connection = await OpenAsync(ct);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+
+        var stop = connection.CreateCommand();
+        stop.Transaction = transaction;
+        stop.CommandText = """
+            UPDATE protective_stops SET sell_at_market_if_missed = $on
+             WHERE stop_id = $id AND state = 'active'
+            RETURNING backstop_armed_id, stop_trigger, stop_limit
+            """;
+        stop.Parameters.AddWithValue("$id", stopId);
+        stop.Parameters.AddWithValue("$on", enabled ? 1 : 0);
+        string? backstop = null, trigger = null, limit = null;
+        var found = false;
+        await using (var reader = await stop.ExecuteReaderAsync(ct))
+        {
+            if (await reader.ReadAsync(ct))
+            {
+                found = true;
+                backstop = reader.IsDBNull(0) ? null : reader.GetString(0);
+                trigger = reader.IsDBNull(1) ? null : reader.GetString(1);
+                limit = reader.IsDBNull(2) ? null : reader.GetString(2);
+            }
+        }
+        if (!found)
+        {
+            await transaction.RollbackAsync(ct);
+            return false;
+        }
+
+        // The backstop is this stop expressed locally (ArmBackstopAsync): a market sale when set, a stop-limit otherwise.
+        // Only while it is still armed: one already firing goes out as it was, and the next one is armed from the row.
+        if (backstop is not null)
+        {
+            var armed = connection.CreateCommand();
+            armed.Transaction = transaction;
+            armed.CommandText = """
+                UPDATE armed_orders SET order_type = $type, price = $price, limit_price = $limit
+                 WHERE armed_id = $id AND state = 'armed'
+                """;
+            armed.Parameters.AddWithValue("$id", backstop);
+            armed.Parameters.AddWithValue("$type", enabled ? "MARKET" : "STOPLOSS");
+            armed.Parameters.AddWithValue("$price", enabled ? DBNull.Value : (object?)trigger ?? DBNull.Value);
+            armed.Parameters.AddWithValue("$limit", enabled ? DBNull.Value : (object?)limit ?? DBNull.Value);
+            await armed.ExecuteNonQueryAsync(ct);
+        }
+
+        await transaction.CommitAsync(ct);
+        return true;
+    }
+
     public async Task<bool> TrySetProtectiveStopStateAsync(
         string stopId,
         string expectedState,
