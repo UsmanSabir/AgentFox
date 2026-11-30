@@ -154,6 +154,50 @@ public sealed partial class TradingCoreEndpoints
             return Results.Ok(new { stopId = successor.StopId, replaces = current.StopId, lowered = lowering });
         }).RequireAuthorization("TradingRiskManager");
 
+        // "Sell at market if missed" on an existing stop (gap review GAP 1, owner 2026-11-30). The row only: the order at the
+        // broker is a stop-limit until it strands and is not touched, so nothing is cancelled or replaced. Recorded in the
+        // decision log with who and why. Risk-manager, as a move is: it decides at what price a held position may be sold.
+        trading.MapPost("/protective-stops/{stopId}/market-if-missed", async (
+            string stopId, MarketIfMissedRequest body, ITradingRepository repository, HttpContext http, CancellationToken ct) =>
+        {
+            if (body.Enabled is not { } enabled)
+                return Results.BadRequest(new { error = "invalid", message = "Say whether to turn it on or off." });
+            var stop = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+                .FirstOrDefault(s => s.StopId == stopId && s.State == "active");
+            if (stop is null || !await repository.SetProtectiveStopMarketIfMissedAsync(stopId, enabled, ct))
+                return Results.NotFound(new { error = "not_found", message = "No active protective stop has that id." });
+
+            var who = http.User.Identity?.Name ?? "owner";
+            var reason = string.IsNullOrWhiteSpace(body.Reason) ? null : body.Reason.Trim()[..Math.Min(200, body.Reason.Trim().Length)];
+            if (repository is IRuleShadowLog log)
+            {
+                try
+                {
+                    await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, "operator.stop-option", stop.Symbol,
+                        stopId, stop.SellAtMarketIfMissed ? "Market if missed: on" : "Market if missed: off",
+                        enabled ? "Market if missed: on" : "Market if missed: off",
+                        $"Changed by {who}{(reason is null ? "" : $": {reason}")}. Stop {stop.StopTrigger} / {stop.StopLimit}."), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    http.RequestServices.GetService<ILogger<TradingCoreEndpoints>>()?.LogWarning(ex, "[ProtectiveStops] The change was made but not logged.");
+                }
+            }
+            http.RequestServices.GetService<ILogger<TradingCoreEndpoints>>()?.LogWarning(
+                "[ProtectiveStops] {StopId} ({Symbol}): sell at market if missed turned {State} by {Who}. {Reason}",
+                stopId, stop.Symbol, enabled ? "ON" : "OFF", who, reason);
+            var worker = http.RequestServices.GetService<ProtectiveStopWorker>();
+            var marketOrders = worker?.MarketOrdersAllowed;
+            return Results.Ok(new
+            {
+                stopId, symbol = stop.Symbol, sellAtMarketIfMissed = enabled, marketOrdersAllowed = marketOrders,
+                message = !enabled ? "Off: if this stop triggers and does not fill, its order stays resting and you are told."
+                    : marketOrders == false
+                        ? "On, but market orders are off in the broker settings, so a missed stop still cannot be sold at market."
+                        : "On: if this stop triggers and does not fill within the grace, it is sold at market, at any price."
+            });
+        }).RequireAuthorization("TradingRiskManager");
+
         // A stop kept off the book (owner, 2026-11-29; ExternalCancels): after its order was cancelled outside Stockji, or
         // to free the shares for a sale by hand. action: "wait" (off for `minutes`, default ExternalCancelHoldMinutes,
         // then put back over what is still held), "off-today" (not put back this session), "release" (put back now).
@@ -245,6 +289,8 @@ public sealed partial class TradingCoreEndpoints
                 State = "active",
                 StateReason = $"Set from the dashboard by {who} on {quantity} held share(s).",
                 OperatorOriginated = true,
+                // The request's own choice, else the stock's plan default (GAP 2), else off.
+                SellAtMarketIfMissed = PositionPlans.MarketIfMissed(body.SellAtMarketIfMissed, plan),
                 CreatedUtc = now,
                 FillConfirmedUtc = now,
                 Note = body.Reason
