@@ -92,6 +92,22 @@ public sealed partial class TradingCoreEndpoints
                             + (proposal.StateReason is { } r ? $": {r}" : ".")
                 });
 
+            // A proposal with its own deadline (a stop set to Ask me) is not executable past it, whatever the queue's
+            // 24-hour TTL says: the owner was asked about THAT moment's price.
+            if (TradingAgent.Watchlist.ProtectiveStopTriggerHandler.DeadlineOf(proposal.Proposal) is { } deadline
+                && DateTime.UtcNow > deadline)
+            {
+                await repository.TrySetProposalStateAsync(proposalId, proposal.Status, "expired",
+                    "Not approved before its deadline.", ct: ct);
+                return Results.Conflict(new
+                {
+                    error = "already_resolved",
+                    proposalId,
+                    status = "expired",
+                    message = $"This proposal lapsed at {TradingAgent.Market.PsxTime.Now(deadline):HH:mm} PKT; nothing was sold."
+                });
+            }
+
             // Claim it before touching the broker. The compare-and-set is what stops a double click
             // from submitting the same orders twice — whoever loses the race gets the conflict below
             // rather than a second live order.

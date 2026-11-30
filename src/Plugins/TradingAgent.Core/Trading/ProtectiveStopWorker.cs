@@ -61,6 +61,7 @@ public sealed class ProtectiveStopWorker
     private readonly IOptions<TradingAgentOptions> _options;
     private readonly ILogger<ProtectiveStopWorker> _logger;
     private readonly IUserNotifier? _notifier;
+    private readonly ProtectiveStopActionSetting? _stopAction;
     private readonly IReadOnlyList<IStopReplacementObserver> _replacementObservers;
     private readonly TradingActivityLog? _activity;
 
@@ -260,8 +261,10 @@ public sealed class ProtectiveStopWorker
         IRuntimePluginOptions<AhkConfig>? brokerConfig = null,
         IMarketPhase? marketPhase = null,
         CompositeLiveQuoteSource? quotes = null,
-        TradingAgent.AhlAnalytics.AhlAnalyticsClient? analytics = null)
+        TradingAgent.AhlAnalytics.AhlAnalyticsClient? analytics = null,
+        ProtectiveStopActionSetting? stopAction = null)
     {
+        _stopAction = stopAction;
         _analytics = analytics;
         _marketPhase = marketPhase;
         _quotes = quotes;
@@ -1831,6 +1834,28 @@ public sealed class ProtectiveStopWorker
         int coveredBefore = 0,
         IProtectiveStopOrderLedger? ledger = null)
     {
+        // Protective stops set to Alert or Ask (owner, 2026-11-30): nothing goes to the broker. The local backstop is
+        // the watcher, and the monitor tells the owner, or asks, at its trigger instead of selling
+        // (ProtectiveStopTriggerHandler). Reported as unprotected, because at the broker it is.
+        if (ProtectiveStopActionSetting.Of(_stopAction) is not ProtectiveStopAction.Place and var watchOnly)
+        {
+            await ArmBackstopAsync(repository, stop, decision.Quantity, ct);
+            var how = watchOnly == ProtectiveStopAction.Alert ? "Alert me" : "Ask me";
+            MarkUnprotected(stop, $"protective stops are set to {how}: watched here, nothing at the broker");
+            if (MarkAlerted(stop, "watch-only", today))
+            {
+                _logger.LogWarning(
+                    "[ProtectiveStops] {StopId} ({Symbol}): stops are set to {How}, so nothing is placed at the broker; "
+                    + "the price is watched here at {Trigger} for {Qty} share(s).",
+                    stop.StopId, stop.Symbol, how, stop.StopTrigger, decision.Quantity);
+                _activity?.Info("Stops",
+                    $"{stop.Symbol}: watched at {stop.StopTrigger:0.##}, nothing at the broker ({how})",
+                    "At the stop you are told, or asked, instead of the shares being sold. This works only while the "
+                    + "agent runs.", symbol: stop.Symbol);
+            }
+            return;
+        }
+
         // The broker last refused on TIMING — typically a board that is not accepting orders — so
         // attempting now would collect the identical refusal. The stop's intent is untouched and the
         // position is no less covered than it was a second ago; this only stops the worker from arguing

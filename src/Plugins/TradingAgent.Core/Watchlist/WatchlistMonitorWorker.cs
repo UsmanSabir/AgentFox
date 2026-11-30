@@ -118,8 +118,12 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         IArmedOrderFireCheck? fireCheck = null,
         TradingAgent.Market.IMarketPhase? marketPhase = null,
         TradingAgent.Reconciliation.TradingReconciliationState? reconciliation = null,
-        TradingPolicyProvider? policy = null)
+        TradingPolicyProvider? policy = null,
+        ProtectiveStopActionSetting? stopAction = null,
+        ProtectiveStopTriggerHandler? stopTriggers = null)
     {
+        _stopAction = stopAction;
+        _stopTriggers = stopTriggers;
         _marketPhase = marketPhase;
         _reconciliation = reconciliation;
         _policy = policy;
@@ -554,6 +558,9 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         bool rulesOnly = false,
         IReadOnlySet<string>? watched = null)
     {
+        // Stop sales the owner was asked about and did not approve in time lapse here, on the monitor's own passes.
+        if (_stopTriggers is not null) await _stopTriggers.SweepAsync(DateTime.UtcNow, ct);
+
         IReadOnlyList<ArmedOrder> armed;
         try
         {
@@ -691,6 +698,14 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
                 _activity?.Info("Armed", $"{order.Symbol}: local backstop stood down", standDown, symbol: order.Symbol);
                 continue;
             }
+
+            // Protective stops set to Alert or Ask (ProtectiveStopAction): the backstop is the only watcher, and at its
+            // trigger it tells the owner, or asks, instead of selling. After the stand-down check, so a stop still
+            // resting at the broker from before the change keeps the backstop quiet, as it always did.
+            if (order.ProtectiveStopId is not null && _stopTriggers is not null
+                && ProtectiveStopActionSetting.Of(_stopAction) is not ProtectiveStopAction.Place and var stopAction
+                && await _stopTriggers.HandleAsync(order, price, stopAction, DateTime.UtcNow, ct))
+                continue;
 
             // An order that was refused waits before it is tried again — a SELL with no free shares, a
             // BUY or SELL a gate or the broker said no to. Placed BEFORE the claim, so a held order
@@ -1474,6 +1489,8 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
     private readonly TradingAgent.Market.IMarketPhase? _marketPhase;
     private readonly TradingAgent.Reconciliation.TradingReconciliationState? _reconciliation;
     private readonly TradingPolicyProvider? _policy;
+    private readonly ProtectiveStopActionSetting? _stopAction;
+    private readonly ProtectiveStopTriggerHandler? _stopTriggers;
     private bool _notReadyReported;
 
     /// <summary>
@@ -1655,6 +1672,9 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
                 string? reason = null;
                 if (proposal.CreatedUtc < ttlCutoff)
                     reason = $"Not acted on within {options.TtlHours}h of being raised.";
+                else if (ProtectiveStopTriggerHandler.DeadlineOf(proposal.Proposal) is { } deadline
+                         && DateTime.UtcNow > deadline)
+                    reason = "Not approved before its deadline.";
                 else if (drift > 0 && DriftedTooFar(proposal, live, drift) is { } drifted)
                     reason = drifted;
 

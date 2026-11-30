@@ -73,6 +73,8 @@ public static class TradingTopics
         NotificationTopics.Register(Stop("no-baseline"), "A protective stop has no usable price baseline.");
         NotificationTopics.Register(Stop("closed"), "A protective stop could not be placed while the market is closed.");
         NotificationTopics.Register(Stop("unauthorised"), "A protective stop is blocked by policy or the kill switch.");
+        NotificationTopics.Register(Stop("alert"), "A stock reached its stop level; with stops set to Alert me, nothing was sold.");
+        NotificationTopics.Register(Stop("ask"), "A stock reached its stop level; with stops set to Ask me, a sale waits for your approval.");
         NotificationTopics.Register(Stop("placement-failed"), "A protective stop failed to reach the broker.");
         NotificationTopics.Register(Stop("left-book"), "A protective stop's order left the broker's book mid-session and is being re-placed.");
         NotificationTopics.Register(ExitRule, "A position plan's exit rule proposed or armed an exit, or flagged a time stop.");

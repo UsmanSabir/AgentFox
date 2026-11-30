@@ -214,6 +214,21 @@ public class TradingAgentOptions
     public int ProtectiveStopRealertMinutes { get; set; } = 15;
 
     /// <summary>
+    /// What a protective stop does at its trigger, agent-wide (<see cref="ProtectiveStopAction"/>, owner 2026-11-30).
+    /// Place (the default) rests it at the broker. Alert and Ask place nothing at the broker and watch the price here:
+    /// Alert tells the owner, Ask files a sell proposal. Only with <see cref="ProtectionFeaturesEnabled"/>; Settings
+    /// <c>protectiveStopAction</c> overrides it without a restart. A stop already resting at the broker when this is
+    /// changed rests until it is cancelled or the session ends.
+    /// </summary>
+    public ProtectiveStopAction ProtectiveStopAction { get; set; } = ProtectiveStopAction.Place;
+
+    /// <summary>
+    /// With <see cref="ProtectiveStopAction"/> Ask: how long the sell proposal waits for approval before it lapses with
+    /// nothing sold. Default 15 minutes (owner, 2026-11-30).
+    /// </summary>
+    public int ProtectiveStopAskMinutes { get; set; } = 15;
+
+    /// <summary>
     /// Minutes a protective stop is kept off the book after its order was cancelled outside Stockji — one order, during
     /// the sitting, not in a halt, the Friday break or a burst (TradingAgent.Watchlist.ExternalCancels) — so the owner
     /// can sell by hand without the stop coming straight back and the broker refusing the sale. Then it is put back

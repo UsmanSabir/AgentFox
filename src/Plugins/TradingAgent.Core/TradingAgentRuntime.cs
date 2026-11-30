@@ -277,6 +277,9 @@ public sealed class TradingAgentRuntime
         // Daily loss limit (plan step 8): switches entries off past the limit, back on at the next session.
         // The per-account switch for the protection UI, alerts and proposals (off by default; ProtectionFeatures).
         services.AddSingleton<ProtectionFeatures>();
+        // What a protective stop does at its trigger (Place / Alert / Ask), and the handler that alerts or asks for it.
+        services.AddSingleton<ProtectiveStopActionSetting>();
+        services.AddSingleton<TradingAgent.Watchlist.ProtectiveStopTriggerHandler>();
         services.AddSingleton<TradingAgent.Risk.DailyLossGuard>();
         services.AddHostedService(sp => sp.GetRequiredService<TradingAgent.Risk.DailyLossGuard>());
         // Position-plan exit rules (plan step 10): proposal-only unless the user opts in to Act.

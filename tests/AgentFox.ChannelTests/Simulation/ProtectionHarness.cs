@@ -95,8 +95,17 @@ internal sealed class ProtectionHarness : IDisposable
         MarketState = new MarketStateService(Calendar, Broker, options, NullLogger<MarketStateService>.Instance,
             scopes: _scopes, notifier: Notifier);
 
+        StopAction = new ProtectiveStopActionSetting(options);
+        StopTriggers = new TradingAgent.Watchlist.ProtectiveStopTriggerHandler(Repository, _policy, options,
+            NullLogger<TradingAgent.Watchlist.ProtectiveStopTriggerHandler>.Instance, Notifier);
         Worker = NewWorker();
     }
+
+    /// <summary>What stops do at their trigger: set <see cref="TradingAgentOptions.ProtectiveStopAction"/> on <see cref="Options"/>.</summary>
+    public ProtectiveStopActionSetting StopAction { get; }
+
+    /// <summary>The handler the monitor calls when a backstop triggers in Alert or Ask.</summary>
+    public TradingAgent.Watchlist.ProtectiveStopTriggerHandler StopTriggers { get; }
 
     public MarketStateService MarketState { get; }
     public ApprovalGate Approvals => _approvals;
@@ -184,7 +193,7 @@ internal sealed class ProtectionHarness : IDisposable
         _scopes, Broker, Broker, Manager, _approvals, Calendar, _window, _policy,
         Microsoft.Extensions.Options.Options.Create(Options), Log,
         activity: null, notifier: Notifier, replacementObservers: null, brokerConfig: _liveAhk,
-        marketPhase: MarketState, quotes: _quotes);
+        marketPhase: MarketState, quotes: _quotes, stopAction: StopAction);
 
     public void Dispose()
     {
