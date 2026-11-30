@@ -978,6 +978,7 @@ public sealed class InvestmentModeOptions
 /// INVESTMENT holding already more than 15% below its one-year weekly high, a TRADE one already below entry − 2 × ATR —
 /// still gets a proposed level: <see cref="BuyRateAtrMultiple"/> × ATR below the broker's average buy rate when that is at
 /// least <see cref="MinAtrBelowClose"/> × ATR under the last close, else <see cref="BelowClosePct"/>% below the close.
+/// So does one whose mode's first stop lands within <see cref="MinAtrBelowPrice"/> × ATR of the price (2026-11-30).
 /// </summary>
 public sealed class StopFallbackOptions
 {
@@ -988,8 +989,15 @@ public sealed class StopFallbackOptions
     /// move would trigger it. Default 1.</summary>
     public decimal MinAtrBelowClose { get; set; } = 1m;
 
-    /// <summary>The last resort, percent below the last settled close. Default 15.</summary>
+    /// <summary>The last resort, percent below the last settled close (an INVESTMENT holding: below the lower of the buy
+    /// rate and the close). Default 15.</summary>
     public decimal BelowClosePct { get; set; } = 15m;
+
+    /// <summary>
+    /// A first stop the mode proposes for a stopless holding must sit at least this many ATRs under the price (the lower
+    /// of the last close and the buy rate); closer, the fallback is proposed instead (owner, 2026-11-30). Default 2. 0 = off.
+    /// </summary>
+    public decimal MinAtrBelowPrice { get; set; } = 2m;
 }
 
 /// <summary>Ahead of an SBP monetary policy statement, the budget, an IMF review or a held company's results.</summary>

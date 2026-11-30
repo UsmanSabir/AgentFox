@@ -128,6 +128,68 @@ public sealed class PositionModesTests
         var weekly = Weeks(250m, 200m, 180m, 190m);
         Assert.AreEqual(212.50m, PositionModes.InvestmentCatastrophicLevel(weekly, null, 15m), "all weeks read when the opening is unknown");
         Assert.AreEqual(170m, PositionModes.InvestmentCatastrophicLevel(weekly, weekly[1].Date, 15m), "the 250 week was before the position");
+        Assert.AreEqual(170m, PositionModes.InvestmentCatastrophicLevel(weekly, null, 15m, unopenedPeakCap: 200m),
+            "no opening date: the high counts no higher than the cap");
+        Assert.AreEqual(170m, PositionModes.InvestmentCatastrophicLevel(weekly, weekly[1].Date, 15m, unopenedPeakCap: 150m),
+            "a known opening date ignores the cap");
+        Assert.AreEqual(212.50m, PositionModes.InvestmentCatastrophicLevel(weekly, null, 15m, unopenedPeakCap: 300m),
+            "a cap above the high changes nothing");
+    }
+
+    [TestMethod]
+    public void AFreshBuyBelowAnOldHighIsNotAdvisedAStopJustUnderThePrice()
+    {
+        // HUBC, magma, 2026-11-30: 1 share bought at 210.90, last settled close 212.01, ATR 3.55, no plan and no opening
+        // date, and a weekly close of about 244 months earlier. The old rule proposed 15% below 244 = 207.58, 1.6% under
+        // the buy; the high now counts no higher than the higher of the buy rate and the close.
+        var weekly = Weeks(244.21m, 230m, 215m, 212.01m);
+        Assert.AreEqual(207.58m, PositionModes.InvestmentCatastrophicLevel(weekly, null, 15m), "the defect, uncapped");
+
+        var level = PositionModes.InvestmentCatastrophicLevel(weekly, null, 15m, PositionModes.PeakCap(210.90m, 212.01m));
+        Assert.AreEqual(180.21m, level);
+        var a = PositionModes.AdviseStop(new PositionPlan { Symbol = "HUBC" }, null, 212.01m, 3.55m, null, level, Options, 210.90m);
+        Assert.AreEqual(("catastrophic", 180.21m), (a!.Kind, a.Level));
+        StringAssert.Contains(a.Reason, "purchase date is unknown");
+
+        // Even the uncapped level would not be proposed now: under 2 ATR from the 210.90 buy, so the fallback stands in.
+        var old = PositionModes.AdviseStop(new PositionPlan { Symbol = "HUBC" }, null, 212.01m, 3.55m, null, 207.58m, Options, 210.90m);
+        Assert.AreEqual(("fallback-investment", 179.27m), (old!.Kind, old.Level));
+    }
+
+    [TestMethod]
+    public void PeakCapIsTheHigherOfTheBuyRateAndTheClose()
+    {
+        Assert.AreEqual(212.01m, PositionModes.PeakCap(210.90m, 212.01m));
+        Assert.AreEqual(250m, PositionModes.PeakCap(250m, 200m));
+        Assert.AreEqual(200m, PositionModes.PeakCap(null, 200m));
+        Assert.IsNull(PositionModes.PeakCap(null, 0m));
+    }
+
+    [TestMethod]
+    public void AFirstStopWithinTwoAtrOfThePriceGivesWayToTheFallback()
+    {
+        var investment = new PositionPlan { Symbol = "AAA" };
+        // 195 is 5 under the 200 close, 1.25 ATR: too close. The fallback: 15% below the close.
+        var a = PositionModes.AdviseStop(investment, null, 200m, 4m, null, investmentLevel: 195m, Options);
+        Assert.AreEqual(("fallback-investment", 170m), (a!.Kind, a.Level));
+
+        // The distance is from the LOWER of the close and the buy rate: 192 is 8 under 200 but 4 under a 196 buy.
+        Assert.AreEqual("catastrophic", PositionModes.AdviseStop(investment, null, 200m, 4m, null, 192m, Options)!.Kind);
+        var fromBuy = PositionModes.AdviseStop(investment, null, 200m, 4m, null, 192m, Options, buyRate: 196m);
+        Assert.AreEqual(("fallback-investment", 166.6m), (fromBuy!.Kind, fromBuy.Level));
+        StringAssert.Contains(fromBuy.Reason, "your average buy rate 196");
+
+        // A TRADE initial stop just inside the minimum also gives way (entry 101, 101 - 2 x 3 = 95 is 1.67 ATR under 100).
+        var trade = new PositionPlan { Symbol = "AAA", Mode = "TRADE", EntryPrice = 101m };
+        Assert.AreNotEqual("initial", PositionModes.AdviseStop(trade, null, 100m, 3m, null, null, Options)!.Kind);
+
+        // No ATR: nothing measured to check against, so the mode's level stands. 0 switches the check off.
+        Assert.AreEqual("catastrophic", PositionModes.AdviseStop(investment, null, 200m, null, null, 195m, Options)!.Kind);
+        var off = new TradingAgentOptions { StopFallback = new StopFallbackOptions { MinAtrBelowPrice = 0m } };
+        Assert.AreEqual("catastrophic", PositionModes.AdviseStop(investment, null, 200m, 4m, null, 195m, off)!.Kind);
+
+        // A raise of an existing stop is never held back by it.
+        Assert.AreEqual(195m, PositionModes.AdviseStop(investment, 150m, 200m, 4m, null, 195m, Options)!.Level);
     }
 
     // ── stop advice ──────────────────────────────────────────────────────────
@@ -192,12 +254,16 @@ public sealed class PositionModesTests
     {
         var plan = new PositionPlan { Symbol = "AAA" };
         // 15% below a one-year weekly high of 250 is 212.50, above the 200 close: the INVESTMENT rule gives nothing.
-        // The buy-rate level 206 - 2 x 4 = 198 is half an ATR under the close: too close, so 15% below the close.
+        // An INVESTMENT fallback is 15% below the lower of the buy rate and the close (2026-11-30), never an ATR distance.
         var a = PositionModes.AdviseStop(plan, currentTrigger: null, 200m, 4m, null, investmentLevel: 212.50m, Options, buyRate: 206m);
-        Assert.AreEqual(("fallback-close", 170m), (a!.Kind, a.Level));
+        Assert.AreEqual(("fallback-investment", 170m), (a!.Kind, a.Level));
 
-        // Exactly 1 ATR under is far enough: 204 - 2 x 4 = 196.
-        var edge = PositionModes.AdviseStop(plan, currentTrigger: null, 200m, 4m, null, investmentLevel: 212.50m, Options, buyRate: 204m);
+        // A TRADE holding whose entry stop is above the price: the buy-rate level 206 - 2 x 4 = 198 is half an ATR under the
+        // close, too close, so 15% below the close; exactly 1 ATR under is far enough: 204 - 2 x 4 = 196.
+        var trade = new PositionPlan { Symbol = "AAA", Mode = "TRADE", EntryPrice = 230m };
+        var t = PositionModes.AdviseStop(trade, currentTrigger: null, 200m, 4m, null, null, Options, buyRate: 206m);
+        Assert.AreEqual(("fallback-close", 170m), (t!.Kind, t.Level));
+        var edge = PositionModes.AdviseStop(trade, currentTrigger: null, 200m, 4m, null, null, Options, buyRate: 204m);
         Assert.AreEqual(("fallback-buy-rate", 196m), (edge!.Kind, edge.Level));
 
         // The INVESTMENT rule works (180 under the 200 close), so it wins over any fallback.

@@ -111,13 +111,29 @@ public static class PositionModes
 
     /// <summary>
     /// The INVESTMENT catastrophic level: <c>pct</c>% below the highest completed weekly close since the position was
-    /// opened (all the weeks read, when the opening date is unknown). Null without a weekly close.
+    /// opened. Null without a weekly close.
+    ///
+    /// <para>When the opening date is unknown, a high from BEFORE the purchase must not set the stop (owner, 2026-11-30):
+    /// HUBC bought at 210.90 got 207.58, 15% below a weekly close of about 244 from months earlier, so a stop meant to sit
+    /// 15% away sat 1.6% away. All the weeks read still count, but the high is taken no higher than
+    /// <paramref name="unopenedPeakCap"/>: the higher of the average buy rate and the last close (<see cref="PeakCap"/>).
+    /// A long-held winner then gets a lower (looser) level than its true high would give, the safe direction.</para>
     /// </summary>
-    public static decimal? InvestmentCatastrophicLevel(IReadOnlyList<PsxEodClose> weekly, DateOnly? openedOn, decimal pct)
+    public static decimal? InvestmentCatastrophicLevel(IReadOnlyList<PsxEodClose> weekly, DateOnly? openedOn, decimal pct,
+        decimal? unopenedPeakCap = null)
     {
         var since = openedOn is { } o ? weekly.Where(w => w.Date >= o.AddDays(-6)).ToList() : weekly.ToList();
         if (since.Count == 0 || pct is <= 0 or >= 100) return null;
-        return Math.Round(since.Max(w => w.Close) * (1m - pct / 100m), 2, MidpointRounding.AwayFromZero);
+        var peak = since.Max(w => w.Close);
+        if (openedOn is null && unopenedPeakCap is { } cap && cap > 0 && cap < peak) peak = cap;
+        return Math.Round(peak * (1m - pct / 100m), 2, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>The cap for <see cref="InvestmentCatastrophicLevel"/> with no opening date: the higher of the buy rate and the last close.</summary>
+    public static decimal? PeakCap(decimal? buyRate, decimal lastClose)
+    {
+        var cap = Math.Max(buyRate is > 0 ? buyRate.Value : 0m, lastClose);
+        return cap > 0 ? cap : null;
     }
 
     // ── Stop advice, both modes ──────────────────────────────────────────────
@@ -129,6 +145,12 @@ public static class PositionModes
     ///
     /// <para>With NO stop, when the mode's rule gives nothing below the price, the fallback (<see cref="FallbackStop"/>,
     /// owner 2026-11-29) still proposes a level, so every unprotected holding gets one.</para>
+    ///
+    /// <para>With NO stop, a mode's level closer to the price than <c>StopFallback.MinAtrBelowPrice</c> x ATR is not
+    /// proposed either (owner, 2026-11-30): an ordinary day's move would sell it, which reads as "already at the stop" the
+    /// moment a purchase lands. The price is the lower of the last close and the buy rate. The fallback takes its place.
+    /// Unknown ATR applies no such check (nothing measured to check against). A RAISE of an existing stop is not checked:
+    /// bringing a stop close is a trail's job.</para>
     /// </summary>
     /// <param name="buyRate">The broker's average buy rate for the holding, for the fallback; null when unknown.</param>
     public static StopAdvice? AdviseStop(PositionPlan plan, decimal? currentTrigger, decimal lastClose, decimal? atr14,
@@ -136,17 +158,42 @@ public static class PositionModes
     {
         if (lastClose <= 0) return null;
         var advice = ModeStop(plan, currentTrigger, lastClose, atr14, highestClose, investmentLevel, options);
-        return advice ?? (currentTrigger is null ? FallbackStop(plan.Symbol, lastClose, atr14, buyRate, options.StopFallback) : null);
+        if (currentTrigger is not null) return advice;
+        if (advice is not null && TooClose(advice.Level, lastClose, atr14, buyRate, options.StopFallback)) advice = null;
+        return advice ?? FallbackStop(plan.Symbol, lastClose, atr14, buyRate, options.StopFallback, Effective(plan));
+    }
+
+    /// <summary>A first stop within <c>MinAtrBelowPrice</c> x ATR of the lower of the last close and the buy rate.</summary>
+    public static bool TooClose(decimal level, decimal lastClose, decimal? atr14, decimal? buyRate, StopFallbackOptions o)
+    {
+        if (atr14 is not { } atr || atr <= 0 || o.MinAtrBelowPrice <= 0) return false;
+        var price = buyRate is > 0 && buyRate.Value < lastClose ? buyRate.Value : lastClose;
+        return price - level < o.MinAtrBelowPrice * atr;
     }
 
     /// <summary>
     /// The fallback proposal for a stopless holding (owner, 2026-11-29): <c>k</c> × ATR below the average buy rate when
     /// that is at least <c>m</c> × ATR under the last close — closer, an ordinary day's move would trigger it — else
     /// <c>p</c>% below the last close, which is always under it. Null only without a close.
+    ///
+    /// <para>An INVESTMENT holding skips the ATR level, which is a trade's distance (owner, 2026-11-30): it gets <c>p</c>%
+    /// below the LOWER of the buy rate and the last close, so the stop is the 15% the mode means.</para>
     /// </summary>
-    public static StopAdvice? FallbackStop(string symbol, decimal lastClose, decimal? atr14, decimal? buyRate, StopFallbackOptions o)
+    public static StopAdvice? FallbackStop(string symbol, decimal lastClose, decimal? atr14, decimal? buyRate, StopFallbackOptions o,
+        string mode = Trade)
     {
         if (lastClose <= 0) return null;
+        if (mode == Investment)
+        {
+            if (o.BelowClosePct is <= 0 or >= 100) return null;
+            var fromBuy = buyRate is > 0 && buyRate.Value < lastClose;
+            var basis = fromBuy ? buyRate!.Value : lastClose;
+            var invest = Math.Round(basis * (1m - o.BelowClosePct / 100m), 2, MidpointRounding.AwayFromZero);
+            return invest > 0
+                ? new StopAdvice("fallback-investment", symbol, invest,
+                    $"{o.BelowClosePct:0.#}% below {(fromBuy ? $"your average buy rate {basis:0.##}" : $"the last close {basis:0.##}")}")
+                : null;
+        }
         if (atr14 is { } atr && atr > 0 && buyRate is { } buy && buy > 0)
         {
             var level = Math.Round(buy - o.BuyRateAtrMultiple * atr, 2, MidpointRounding.AwayFromZero);
@@ -180,7 +227,9 @@ public static class PositionModes
         {
             if (investmentLevel is { } level)
                 Consider("catastrophic", level, $"{options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct:0.#}% below "
-                    + $"{symbol}'s highest weekly close{(plan.OpenedOn is { } o ? $" since {o:yyyy-MM-dd}" : "")}");
+                    + (plan.OpenedOn is { } o
+                        ? $"{symbol}'s highest weekly close since {o:yyyy-MM-dd}"
+                        : $"{symbol}'s highest weekly close, counted no higher than your buy rate or the last close (the purchase date is unknown)"));
             return best;
         }
 

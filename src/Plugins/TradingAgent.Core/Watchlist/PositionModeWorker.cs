@@ -107,8 +107,10 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                     ? reading.Closes.Where(c => c.Date >= opened).Select(c => (decimal?)c.Close).Max()
                     : plan.HighestClose;
                 var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
+                // No buy rate is read here: with no opening date the cap is the last close, which only ever lowers the
+                // level (a high from before the purchase never raises a stop to just under the price).
                 var investmentLevel = PositionModes.InvestmentCatastrophicLevel(
-                    weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct);
+                    weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, PositionModes.PeakCap(null, last));
 
                 if (PositionModes.AdviseStop(plan, trigger, last, reading.Atr, highest, investmentLevel, options) is not { } a) continue;
                 if (_lastAdvised.TryGetValue(symbol, out var before) && before == a.Level) continue;   // said already
