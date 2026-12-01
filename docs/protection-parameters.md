@@ -41,6 +41,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 | Parameter | Default | Unit | Settings key | Meaning |
 |---|---|---|---|---|
 | `ExitRulesAction` | `Propose` | Off / Propose / Act | `exitRulesAction` | What a position plan's exit rules do when they fire: propose a sale you approve, or arm it. |
+| `AutoRaiseStops` | `true` | true / false | `autoRaiseStops` | Raise the stops you set after each close to the level the position's mode gives, never lower. Off: the level is only suggested. The sale at the stop still follows ProtectiveStopAction. |
 | `CorporateActionStops` | `Propose` | Off / Propose / Act | — | On an ex-date, propose (or make) the stop adjustment for a dividend or bonus; rights are only flagged. |
 | `LowerLockQueueEnabled` | `false` | true / false | — | Re-queue a stranded stop at the lower circuit when the stock locks there. Off until the broker confirms. |
 
@@ -50,14 +51,15 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 |---|---|---|---|---|
 | `TradeMode.InitialStopAtrMultiple` | `2` | × ATR14 below entry | — | TRADE: the stop proposed when a position has none. |
 | `TradeMode.BreakEvenAtR` | `1.5` | R | — | TRADE: the stop is proposed at the entry once the highest close reaches this. |
-| `TradeMode.TrailAtrMultiple` | `2.5` | × ATR14 below the highest close | — | TRADE: the trail, on settled closes, proposed up-only. |
+| `TradeMode.TrailAtrMultiple` | `3` | × ATR14 below the highest close | — | TRADE: the trail, on settled closes, up-only (applied when AutoRaiseStops is on). A plan's Trail × ATR wins. |
 | `TradeMode.TimeStopWeeks` | `6` | weeks | — | TRADE: no close at +1R within this many weeks is flagged; a plan's own wins. Empty = off. |
 | `TradeMode.RelativeStrengthExit` | `true` | true / false | — | TRADE: the relative-strength exit against the KSE-100. |
 | `TradeMode.VolumeClimax` | `true` | true / false | — | TRADE: the volume-climax exit. |
 | `TradeMode.VolumeClimaxDropPct` | `3` | % from the previous close | — | Volume climax: the fall that can fire it. |
 | `TradeMode.VolumeClimaxAdvMultiple` | `2` | × 20-session average volume | — | Volume climax: the volume that can fire it. |
 | `TradeMode.VolumeClimaxExitPct` | `50` | % of the position | — | Volume climax: the share proposed for sale. |
-| `InvestmentMode.CatastrophicBelowHighestWeeklyClosePct` | `15` | % below the highest weekly close | — | INVESTMENT: the catastrophic stop, proposed up-only. |
+| `InvestmentMode.CatastrophicBelowHighestWeeklyClosePct` | `15` | % below the highest weekly close | — | INVESTMENT: the first stop (and every raise when InvestmentMode.TrailAtrMultiple is 0). |
+| `InvestmentMode.TrailAtrMultiple` | `3.5` | × ATR14 below the highest close | — | INVESTMENT: the trail for a holding that has a stop, up-only (applied when AutoRaiseStops is on). A plan's Trail × ATR wins. 0 = the catastrophic level instead. |
 | `StopFallback.BuyRateAtrMultiple` | `2` | × ATR14 | — | Fallback proposal for a stopless holding whose mode gives no level under the price: this far below the average buy rate. |
 | `StopFallback.MinAtrBelowClose` | `1` | × ATR14 | — | The buy-rate fallback is used only at least this far under the last close; else the percent fallback. |
 | `StopFallback.BelowClosePct` | `15` | % below the last close | — | The last-resort fallback proposal; INVESTMENT: below the lower of the buy rate and the last close. |

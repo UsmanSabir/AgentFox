@@ -52,7 +52,11 @@ public sealed record PositionPlan
     /// <summary>Closing-price rule level: a settled close below it queues an exit at the next open. Inactive until step 10.</summary>
     public decimal? ClosingRuleLevel { get; init; }
 
-    /// <summary>Trail k in k × ATR14 below the highest settled close. Inactive until step 10.</summary>
+    /// <summary>
+    /// Trail k in k × ATR14 below the highest settled close, for this stock only: it replaces the mode's multiple (TRADE 3,
+    /// INVESTMENT 3.5) in <see cref="PositionModes.AdviseStop"/>, which raises the stop by itself when AutoRaiseStops is
+    /// on (owner, 2026-12-01). Null = the mode's.
+    /// </summary>
     public decimal? TrailAtrMultiple { get; init; }
 
     /// <summary>Highest settled close since entry, for the trail. Written by the rule, not by a person.</summary>
