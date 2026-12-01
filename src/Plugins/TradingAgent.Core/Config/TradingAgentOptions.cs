@@ -152,6 +152,17 @@ public class TradingAgentOptions
     public TradingAgent.Watchlist.ExitRuleAction ExitRulesAction { get; set; } = TradingAgent.Watchlist.ExitRuleAction.Propose;
 
     /// <summary>
+    /// Move protective stops up by themselves after each close (owner, 2026-12-01: "let things be managed without me"),
+    /// to the level the position's mode gives — TRADE: break-even and a <see cref="TradeModeOptions.TrailAtrMultiple"/> ×
+    /// ATR trail; INVESTMENT: a <see cref="InvestmentModeOptions.TrailAtrMultiple"/> × ATR trail — never down. Only stops
+    /// a person set (a strategy's stops follow its own exit plan, and a self-trailing stop raises itself). This reverses
+    /// the 2026-11-28 rule that stop advice was proposal-only; the SALE at a stop still follows
+    /// <see cref="ProtectiveStopAction"/>, so with Ask nothing is sold without approval. Default on; Settings
+    /// <c>autoRaiseStops</c> turns it off, and the advice is then only told, as before.
+    /// </summary>
+    public bool AutoRaiseStops { get; set; } = true;
+
+    /// <summary>
     /// The protection work users see — its UI, alerts and proposals (<see cref="ProtectionFeatures"/>). Off by default
     /// (owner, 2026-11-29): switched on per account (Settings <c>protectionFeatures</c>) to evaluate on one hosted
     /// account before anyone else gets it. The order-pipeline safety fixes are not behind it.
@@ -924,8 +935,9 @@ public sealed class WatchdogOptions
 }
 
 /// <summary>
-/// TRADE positions (plan step 11; owner, 2026-11-28): an agent strategy's own positions. Every value feeds a proposal or
-/// an alert; none places, moves or cancels an order by itself.
+/// TRADE positions (plan step 11; owner, 2026-11-28): an agent strategy's own positions. The stop levels here move a
+/// stop up by themselves when <see cref="TradingAgentOptions.AutoRaiseStops"/> is on (owner, 2026-12-01); the exit
+/// rules still only propose or arm, as <see cref="TradingAgentOptions.ExitRulesAction"/> says.
 /// </summary>
 public sealed class TradeModeOptions
 {
@@ -935,8 +947,13 @@ public sealed class TradeModeOptions
     /// <summary>Once the highest settled close reaches entry + this many R, the stop is proposed at the entry. Default 1.5.</summary>
     public decimal BreakEvenAtR { get; set; } = 1.5m;
 
-    /// <summary>Trail, in ATR14 below the highest settled close (closes, not intraday highs). Default 2.5.</summary>
-    public decimal TrailAtrMultiple { get; set; } = 2.5m;
+    /// <summary>
+    /// Trail, in ATR14 below the highest settled close (closes, not intraday highs). Default 3 (owner, 2026-12-01: 2.5
+    /// until then). A replay of the KSE-100 over Oct 2025 – Nov 2026 found 3 the best balance: it beat holding by the
+    /// most and cut the worst 5% of positions from −29% to −13%, where 2.5 sold on more ordinary dips. A plan's own
+    /// <see cref="TradingAgent.Watchlist.PositionPlan.TrailAtrMultiple"/> wins.
+    /// </summary>
+    public decimal TrailAtrMultiple { get; set; } = 3m;
 
     /// <summary>
     /// Time stop for TRADE positions: no settled close at +1R within this many weeks → flagged. Default 6 (owner,
@@ -961,13 +978,27 @@ public sealed class TradeModeOptions
 }
 
 /// <summary>
-/// INVESTMENT positions (plan step 11; owner, 2026-11-28): manual buys and existing holdings. No time stop, no
-/// relative-strength exit, no ATR trail; other rule firings arrive as thesis-break alerts.
+/// INVESTMENT positions (plan step 11; owner, 2026-11-28): manual buys and existing holdings. No time stop and no
+/// relative-strength exit; other rule firings arrive as thesis-break alerts. Since 2026-12-01 an existing stop trails
+/// <see cref="TrailAtrMultiple"/> × ATR below the highest close, where it used to follow the catastrophic level.
 /// </summary>
 public sealed class InvestmentModeOptions
 {
-    /// <summary>The catastrophic stop, percent below the highest completed weekly close since the position opened. Default 15.</summary>
+    /// <summary>
+    /// The catastrophic stop, percent below the highest completed weekly close since the position opened. Default 15.
+    /// Since 2026-12-01 it sets an INVESTMENT holding's FIRST stop only (and every raise when
+    /// <see cref="TrailAtrMultiple"/> is 0).
+    /// </summary>
     public decimal CatastrophicBelowHighestWeeklyClosePct { get; set; } = 15m;
+
+    /// <summary>
+    /// The INVESTMENT trail, in ATR14 below the highest settled close, for a holding that already has a stop. Default 3.5
+    /// (owner, 2026-12-01). It replaced the catastrophic level as the raise: in a replay of the KSE-100 over Oct 2025 –
+    /// Nov 2026 that level sold about 16% under the peak, near the bottom of corrections, and did worse than holding,
+    /// where a 3.5 × ATR trail beat holding and sold on fewer dips than a tighter one. A plan's own
+    /// <see cref="TradingAgent.Watchlist.PositionPlan.TrailAtrMultiple"/> wins. 0 = the catastrophic level, as before.
+    /// </summary>
+    public decimal TrailAtrMultiple { get; set; } = 3.5m;
 
     /// <summary>A completed weekly close below this many weeks' average proposes an exit. Default 40.</summary>
     public int WeeklyAverageWeeks { get; set; } = 40;

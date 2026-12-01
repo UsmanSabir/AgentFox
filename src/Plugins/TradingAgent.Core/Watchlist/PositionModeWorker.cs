@@ -13,6 +13,7 @@ using TradingAgent.Market;
 using TradingAgent.Persistence;
 using TradingAgent.Reconciliation;
 using TradingAgent.Research;
+using TradingAgent.Trading;
 
 namespace TradingAgent.Watchlist;
 
@@ -20,8 +21,10 @@ namespace TradingAgent.Watchlist;
 /// The TRADE / INVESTMENT advice of plan step 11, once per settled session while the market is shut:
 ///
 /// <list type="bullet">
-/// <item><b>Stop advice</b> (<see cref="PositionModes.AdviseStop"/>): the level the position's mode would like, up-only.
-/// Written to the decision log and alerted when it changes; the owner applies it with the stop-move endpoint.</item>
+/// <item><b>Stop raises</b> (<see cref="PositionModes.AdviseStop"/>): the level the position's mode would like, up-only.
+/// With <c>AutoRaiseStops</c> on (the default, owner 2026-12-01) every stop a person set is RAISED to it by itself
+/// (<see cref="StopAutoRaise"/>), written to the decision log and told in one message per pass. A strategy's stop, or
+/// every stop with the setting off, is only advised: logged and alerted, applied by a person with the stop-move endpoint.</item>
 /// <item><b>Pre-event</b>: <see cref="PreEventOptions.TradingDaysBefore"/> trading days before an SBP MPS, a budget, an
 /// IMF review (from <c>macro-events.yaml</c>) or a held company's results (board meetings from the analytics feed).
 /// TRADE: a trade PROPOSAL to sell <see cref="PreEventOptions.TradeTrimPct"/>% and the stop tightening in words.
@@ -29,9 +32,10 @@ namespace TradingAgent.Watchlist;
 /// </list>
 ///
 /// <para>
-/// Never places, moves or cancels an order: every output is a proposal a person approves, an alert, or a decision-log
-/// row (owner, 2026-11-28: step 11 is proposal-only). With <c>ExitRulesAction</c> Off no proposal is written; alerts and
-/// decision-log rows still are.
+/// Never places or cancels an order. The one thing it changes by itself is a stop's LEVEL, upward, through the same
+/// supersede path a person's move takes (owner, 2026-12-01, reversing step 11's proposal-only rule of 2026-11-28 for stop
+/// levels). Everything else is a proposal a person approves, an alert, or a decision-log row. With <c>ExitRulesAction</c>
+/// Off no proposal is written; alerts and decision-log rows still are.
 /// </para>
 /// </summary>
 public sealed class PositionModeWorker(IServiceProvider services, ILogger<PositionModeWorker> logger) : BackgroundService
@@ -78,7 +82,10 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
         var saved = repository is IPositionPlanStore store
             ? (await store.GetPositionPlansAsync(ct)).ToDictionary(p => p.Symbol, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, PositionPlan>(StringComparer.OrdinalIgnoreCase);
-        var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct)).Where(s => s.State == "active").ToList();
+        var open = await repository.GetProtectiveStopsAsync(openOnly: true, ct);
+        var stops = open.Where(s => s.State == "active").ToList();
+        var raisable = AutoRaise(options) ? StopAutoRaise.Raisable(open) : [];
+        var raisedLines = new List<string>();
         await RestoreAsync(repository, today, ct);
 
         var readings = new Dictionary<string, Reading>(StringComparer.OrdinalIgnoreCase);
@@ -113,6 +120,41 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                     weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, PositionModes.PeakCap(null, last));
 
                 if (PositionModes.AdviseStop(plan, trigger, last, reading.Atr, highest, investmentLevel, options) is not { } a) continue;
+
+                // Applied by itself (owner, 2026-12-01) to the stops a person set; a strategy's stop is left to its plan
+                // and still only advised below.
+                var mine = raisable.Where(s => s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase) && s.StopTrigger < a.Level).ToList();
+                if (mine.Count > 0)
+                {
+                    var limit = PositionPlans.LimitFor(a.Level, saved.GetValueOrDefault(symbol), options.StopLimitOffsetPct);
+                    var from = mine.Max(s => s.StopTrigger);
+                    var done = 0;
+                    foreach (var head in mine)
+                    {
+                        try
+                        {
+                            await repository.SaveProtectiveStopAsync(
+                                StopAutoRaise.Raised(head, a.Level, limit, a.Reason, saved.GetValueOrDefault(symbol)), ct);
+                            done++;
+                        }
+                        catch (Exception ex) when (ex is ProtectiveStopLoweringRefusedException or ProtectiveStopSupersedeConflictException)
+                        {
+                            // Another raise got there first (a person, or a strategy); this one waits for the next pass.
+                            logger.LogWarning("[PositionModes] {Symbol}: stop {StopId} not raised to {Level}: {Why}", symbol, head.StopId, a.Level, ex.Message);
+                        }
+                    }
+                    if (done > 0)
+                    {
+                        _lastAdvised[symbol] = a.Level;
+                        advice.Add(a);
+                        logger.LogWarning("[PositionModes] {Symbol}: raised {Count} stop(s) {From} -> {To} ({Why}).", symbol, done, from, a.Level, a.Reason);
+                        await RecordAsync(repository, StopRule, symbol, $"Stop at {from:0.##}", $"Raised to {a.Level:0.##}",
+                            $"{PositionModes.Effective(plan)}: {a.Reason}. Raised automatically.", ct, AdviceSubject(symbol, a.Level));
+                        raisedLines.Add($"• {symbol}: {from:0.##} → {a.Level:0.##} — {a.Reason}");
+                        continue;
+                    }
+                }
+
                 if (_lastAdvised.TryGetValue(symbol, out var before) && before == a.Level) continue;   // said already
                 _lastAdvised[symbol] = a.Level;
                 advice.Add(a);
@@ -124,6 +166,18 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                     + "_Advice only: nothing was changed. Apply it from the stop, or leave the stop where it is._");
             }
             _advisedFor = settledDay;
+            if (raisedLines.Count > 0)
+            {
+                services.GetService<ProtectiveStopWorker>()?.TriggerSoon();
+                var atStop = ProtectiveStopActionSetting.Of(services.GetService<ProtectiveStopActionSetting>()) switch
+                {
+                    ProtectiveStopAction.Ask => "you are asked to approve the sale",
+                    ProtectiveStopAction.Alert => "you are told; nothing is sold",
+                    _ => "the broker sells"
+                };
+                await NotifyAsync($"🛡️ **Stops raised** ({raisedLines.Count})\n{string.Join("\n", raisedLines)}\n"
+                    + $"_Raised after the close, never lowered. At a stop {atStop}._");
+            }
         }
 
         var preEvent = await PreEventAsync(repository, calendar, options, held, saved, stops, ReadAsync, today, ct);
@@ -259,6 +313,16 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
             logger.LogWarning(ex, "[PositionModes] The macro calendar could not be read; no macro events this pass.");
             return [];
         }
+    }
+
+    /// <summary>Whether stops are raised by themselves: the Settings value <c>autoRaiseStops</c> first, then the option.</summary>
+    private bool AutoRaise(TradingAgentOptions options)
+    {
+        var runtime = services.GetService<AgentFox.Plugins.PluginConfigManager>()?.GetConfig("trading-agent");
+        return runtime is not null && runtime.TryGetValue("autoRaiseStops", out var raw)
+               && bool.TryParse(raw?.ToString(), out var chosen)
+            ? chosen
+            : options.AutoRaiseStops;
     }
 
     private ExitRuleAction ExitRulesAction(TradingAgentOptions options)

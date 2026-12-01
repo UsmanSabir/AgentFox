@@ -42,7 +42,9 @@ public sealed class PositionModesTests
     public void TheOwnersValuesAreTheDefaults()
     {
         var t = Options.TradeMode;
-        Assert.AreEqual((2m, 1.5m, 2.5m), (t.InitialStopAtrMultiple, t.BreakEvenAtR, t.TrailAtrMultiple));
+        Assert.AreEqual((2m, 1.5m, 3m), (t.InitialStopAtrMultiple, t.BreakEvenAtR, t.TrailAtrMultiple), "owner 2026-12-01: 3 x ATR");
+        Assert.AreEqual(3.5m, Options.InvestmentMode.TrailAtrMultiple, "owner 2026-12-01: 3.5 x ATR");
+        Assert.IsTrue(Options.AutoRaiseStops, "owner 2026-12-01: stops move up by themselves");
         Assert.IsTrue(t.RelativeStrengthExit && t.VolumeClimax);
         Assert.AreEqual((3m, 2m, 50m), (t.VolumeClimaxDropPct, t.VolumeClimaxAdvMultiple, t.VolumeClimaxExitPct));
         Assert.AreEqual(6, t.TimeStopWeeks, "owner: 6 weeks");
@@ -188,8 +190,9 @@ public sealed class PositionModesTests
         var off = new TradingAgentOptions { StopFallback = new StopFallbackOptions { MinAtrBelowPrice = 0m } };
         Assert.AreEqual("catastrophic", PositionModes.AdviseStop(investment, null, 200m, 4m, null, 195m, off)!.Kind);
 
-        // A raise of an existing stop is never held back by it.
-        Assert.AreEqual(195m, PositionModes.AdviseStop(investment, 150m, 200m, 4m, null, 195m, Options)!.Level);
+        // A raise of an existing stop is never held back by it (the catastrophic level, with the INVESTMENT trail off).
+        var noTrail = new TradingAgentOptions { InvestmentMode = new InvestmentModeOptions { TrailAtrMultiple = 0m } };
+        Assert.AreEqual(195m, PositionModes.AdviseStop(investment, 150m, 200m, 4m, null, 195m, noTrail)!.Level);
     }
 
     // ── stop advice ──────────────────────────────────────────────────────────
@@ -206,11 +209,11 @@ public sealed class PositionModesTests
     public void ATradeIsAdvisedTheHigherOfBreakEvenAndTheTrailAndNeverLower()
     {
         var plan = new PositionPlan { Symbol = "PPL", Mode = "TRADE", EntryPrice = 100m, InitialStop = 94m };
-        // +1.5R = 109; highest 110 → break-even 100; trail 110 − 2.5 × 2 = 105 → the trail wins.
+        // +1.5R = 109; highest 110 → break-even 100; trail 110 − 3 × 2 = 104 → the trail wins.
         var a = PositionModes.AdviseStop(plan, 94m, 108m, 2m, 110m, null, Options);
-        Assert.AreEqual(("trail", 105m), (a!.Kind, a.Level));
+        Assert.AreEqual(("trail", 104m), (a!.Kind, a.Level));
 
-        // A wide ATR: trail 110 − 2.5 × 6 = 95, break-even 100 wins.
+        // A wide ATR: trail 110 − 3 × 6 = 92, break-even 100 wins.
         Assert.AreEqual(("break-even", 100m), (PositionModes.AdviseStop(plan, 94m, 108m, 6m, 110m, null, Options)!.Kind, 100m));
 
         Assert.IsNull(PositionModes.AdviseStop(plan, 106m, 108m, 2m, 110m, null, Options), "never below the current stop");
@@ -218,12 +221,35 @@ public sealed class PositionModesTests
     }
 
     [TestMethod]
-    public void AnInvestmentIsAdvisedOnlyItsCatastrophicLevel()
+    public void AnInvestmentStopTrailsThreeAndAHalfAtrBelowTheHighestClose()
     {
+        // Owner, 2026-12-01: an existing INVESTMENT stop trails 3.5 x ATR below the highest close (230 - 35 = 195), where it
+        // used to follow the catastrophic level (170).
         var plan = new PositionPlan { Symbol = "PPL" };
-        var a = PositionModes.AdviseStop(plan, 150m, 200m, 2m, 230m, investmentLevel: 170m, Options);
-        Assert.AreEqual(("catastrophic", 170m), (a!.Kind, a.Level));
-        Assert.IsNull(PositionModes.AdviseStop(plan, 180m, 200m, 2m, 230m, 170m, Options), "no ATR trail, and never lower");
+        var a = PositionModes.AdviseStop(plan, 150m, 200m, 10m, 230m, investmentLevel: 170m, Options);
+        Assert.AreEqual(("trail", 195m), (a!.Kind, a.Level));
+        Assert.IsNull(PositionModes.AdviseStop(plan, 196m, 200m, 10m, 230m, 170m, Options), "never lower");
+        Assert.IsNull(PositionModes.AdviseStop(plan, 150m, 200m, 8m, 230m, 170m, Options), "230 - 28 = 202 is above the close: nothing");
+
+        // No ATR, or the trail switched off (0): the catastrophic level, as before.
+        Assert.AreEqual(("catastrophic", 170m), (PositionModes.AdviseStop(plan, 150m, 200m, null, 230m, 170m, Options)!.Kind, 170m));
+        var off = new TradingAgentOptions { InvestmentMode = new InvestmentModeOptions { TrailAtrMultiple = 0m } };
+        Assert.AreEqual(("catastrophic", 170m), (PositionModes.AdviseStop(plan, 150m, 200m, 10m, 230m, 170m, off)!.Kind, 170m));
+
+        // The first stop is still the catastrophic level, never the trail.
+        Assert.AreEqual("catastrophic", PositionModes.AdviseStop(plan, null, 200m, 10m, 230m, 170m, Options)!.Kind);
+    }
+
+    [TestMethod]
+    public void APlansOwnTrailMultipleReplacesTheModesInEitherMode()
+    {
+        var investment = new PositionPlan { Symbol = "PPL", TrailAtrMultiple = 2m };
+        var a = PositionModes.AdviseStop(investment, 150m, 220m, 10m, 230m, 170m, Options);
+        Assert.AreEqual(("trail", 210m), (a!.Kind, a.Level), "230 - 2 x 10");
+        StringAssert.Contains(a.Reason, "this stock's plan");
+
+        var trade = new PositionPlan { Symbol = "PPL", Mode = "TRADE", TrailAtrMultiple = 5m };
+        Assert.AreEqual(180m, PositionModes.AdviseStop(trade, 150m, 200m, 10m, 230m, null, Options)!.Level, "230 - 5 x 10");
     }
 
     // ── The fallback stop (owner, 2026-11-29): a stopless holding whose mode gives no level under the price ──────
@@ -269,8 +295,8 @@ public sealed class PositionModesTests
         // The INVESTMENT rule works (180 under the 200 close), so it wins over any fallback.
         Assert.AreEqual("catastrophic", PositionModes.AdviseStop(plan, null, 200m, 4m, null, 180m, Options, 204m)!.Kind);
 
-        // With a stop already standing, advice only ever raises it: no fallback.
-        Assert.IsNull(PositionModes.AdviseStop(plan, currentTrigger: 150m, 200m, 4m, null, 212.50m, Options, 204m));
+        // With a stop already standing, advice only ever raises it: no fallback (the 3.5 x ATR trail, 186, is under it).
+        Assert.IsNull(PositionModes.AdviseStop(plan, currentTrigger: 190m, 200m, 4m, null, 212.50m, Options, 204m));
     }
 
     // ── pre-event ────────────────────────────────────────────────────────────
