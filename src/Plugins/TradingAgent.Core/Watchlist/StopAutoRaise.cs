@@ -1,0 +1,51 @@
+using System.Globalization;
+
+namespace TradingAgent.Watchlist;
+
+/// <summary>
+/// Moving a stop up by itself (owner, 2026-12-01: "let things be managed without me"). Pure, for tests:
+/// <see cref="PositionModeWorker"/> asks <see cref="PositionModes.AdviseStop"/> for the level, and this says which stops
+/// take it and what the replacing row is. Up only, never down; the row goes through the same supersede path as a person's
+/// move (<c>POST /protective-stops/{id}/move</c>), so the stop worker cancels and replaces it at the broker as it does then.
+///
+/// <para><b>Only stops a person set</b> (<see cref="ProtectiveStop.OperatorOriginated"/>): a strategy's stop follows its own
+/// exit plan, and moving it here would fight that plan. A self-trailing stop (<see cref="ProtectiveStop.TrailAtrMultiple"/>,
+/// an AI agent's) raises itself. One link at a time: a stop already being replaced, or still replacing one, waits.</para>
+/// </summary>
+public static class StopAutoRaise
+{
+    /// <summary>The open stops this rule may raise.</summary>
+    public static IReadOnlyList<ProtectiveStop> Raisable(IReadOnlyList<ProtectiveStop> open)
+    {
+        var openIds = open.Select(s => s.StopId).ToHashSet(StringComparer.Ordinal);
+        var replaced = open.Where(s => s.SupersedesStopId is { Length: > 0 }).Select(s => s.SupersedesStopId!)
+            .ToHashSet(StringComparer.Ordinal);
+        return open.Where(s => s is { State: "active", OperatorOriginated: true }
+                               && s.TrailAtrMultiple is not > 0m
+                               && !replaced.Contains(s.StopId)
+                               && !(s.SupersedesStopId is { Length: > 0 } p && openIds.Contains(p)))
+            .ToList();
+    }
+
+    /// <summary>
+    /// The row that replaces <paramref name="head"/> at <paramref name="trigger"/>: only the level moves, everything else
+    /// is carried. "Sell at market if missed" is turned ON unless the stock's plan says off (owner, 2026-12-01: a moved stop
+    /// is a trailing stop, and a trailing stop that strands on a gap protects nothing); a stop already on keeps it.
+    /// </summary>
+    public static ProtectiveStop Raised(ProtectiveStop head, decimal trigger, decimal limit, string reason, PositionPlan? plan) => head with
+    {
+        StopId = Guid.NewGuid().ToString("N"),
+        StopTrigger = trigger,
+        StopLimit = limit,
+        SupersedesStopId = head.StopId,
+        PlacedQuantity = 0,
+        LastPlacedSessionDate = null,
+        LastOrderNo = null,
+        LocalBackstopArmedId = null,
+        CreatedUtc = DateTime.UtcNow,
+        ClosedUtc = null,
+        LoweringAuthorizedBy = null,
+        SellAtMarketIfMissed = head.SellAtMarketIfMissed || (plan?.SellAtMarketIfMissed ?? true),
+        Note = string.Create(CultureInfo.InvariantCulture, $"Raised automatically {head.StopTrigger:0.##} → {trigger:0.##}: {reason}.")
+    };
+}

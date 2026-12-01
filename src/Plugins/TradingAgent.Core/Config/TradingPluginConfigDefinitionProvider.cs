@@ -122,6 +122,18 @@ public sealed class TradingPluginConfigDefinitionProvider : IPluginConfigDefinit
                 },
                 new PluginConfigFieldDefinition
                 {
+                    Key = "autoRaiseStops",
+                    Label = "Move stops up automatically",
+                    Description = "After each close, raise every stop you set to the level its position's mode gives " +
+                                  "(Trade: break-even, then 3 × ATR below the highest close; Investment: 3.5 × ATR; a " +
+                                  "position plan's own Trail × ATR wins). A stop is never lowered. What happens AT the stop " +
+                                  "still follows Protective stops: with Ask, nothing is sold without your approval. Off: the " +
+                                  "new level is only suggested. Needs the protection features on.",
+                    Type = "boolean",
+                    DefaultValue = options.AutoRaiseStops
+                },
+                new PluginConfigFieldDefinition
+                {
                     Key = "dailyLossLimitPct",
                     Label = "Daily loss limit (%)",
                     Description = "When the day's loss reaches this percent of the start-of-day value, new buys switch off " +

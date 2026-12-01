@@ -265,55 +265,10 @@ public sealed partial class TradingCoreEndpoints
 
         // Protect a holding (P0 "propose stop"): the owner's click on a proposed — or their own — stop. Sized against the
         // last healthy custody read less what active stops already cover; never above the price. Placed by the stop worker.
-        trading.MapPost("/protective-stops", async (
-            ProtectHoldingRequest body, ITradingRepository repository, TradingReconciliationState reconciliation,
-            IOptions<TradingAgentOptions> options, HttpContext http, CancellationToken ct) =>
+        trading.MapPost("/protective-stops", async (ProtectHoldingRequest body, HttpContext http, CancellationToken ct) =>
         {
-            var symbol = (body.Symbol ?? "").Trim().ToUpperInvariant();
-            if (symbol.Length == 0 || body.Trigger is not > 0)
-                return Results.BadRequest(new { error = "invalid", message = "A symbol and a positive trigger are required." });
-            var snapshot = reconciliation.Current;
-            if (!snapshot.Supported || !snapshot.Healthy)
-                return Results.Conflict(new { error = "account_unread", message = "The account could not be read just now, so nothing was set. Try again shortly." });
-            var held = (int)Math.Floor(snapshot.Positions.Where(p => p.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)).Sum(p => p.Quantity));
-            var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
-                .Where(s => s.State == "active" && s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)).ToList();
-            var free = held - stops.Sum(s => s.DesiredQuantity);
-            if (free <= 0)
-                return Results.Conflict(new { error = "covered", message = held <= 0 ? $"{symbol} is not held." : $"Every {symbol} share already has a stop." });
-            var quantity = body.Quantity is > 0 ? Math.Min(body.Quantity.Value, free) : free;
-
-            var plan = repository is IPositionPlanStore store ? await store.GetPositionPlanAsync(symbol, ct) : null;
-            var limit = body.Limit is > 0 ? body.Limit.Value : PositionPlans.LimitFor(body.Trigger.Value, plan, options.Value.StopLimitOffsetPct);
-            if (limit > body.Trigger)
-                return Results.BadRequest(new { error = "invalid_levels", message = "The limit must be at or below the trigger." });
-            var last = http.RequestServices.GetService<CompositeLiveQuoteSource>() is { } quotes
-                       && (await quotes.GetQuotesAsync(ct)).Quotes.TryGetValue(symbol, out var q) ? q.Current : null;
-            if (last is > 0 && body.Trigger >= last)
-                return Results.BadRequest(new { error = "above_price", message = $"A stop at {body.Trigger} is at or above the price {last}: it would sell at once." });
-
-            var who = http.User.Identity?.Name ?? "owner";
-            var now = DateTime.UtcNow;
-            var stop = new ProtectiveStop
-            {
-                StopId = Guid.NewGuid().ToString("N"),
-                Symbol = symbol,
-                StopTrigger = body.Trigger.Value,
-                StopLimit = limit,
-                DesiredQuantity = quantity,
-                Recurring = true,
-                State = "active",
-                StateReason = $"Set from the dashboard by {who} on {quantity} held share(s).",
-                OperatorOriginated = true,
-                // The request's own choice, else the stock's plan default (GAP 2), else off.
-                SellAtMarketIfMissed = PositionPlans.MarketIfMissed(body.SellAtMarketIfMissed, plan),
-                CreatedUtc = now,
-                FillConfirmedUtc = now,
-                Note = body.Reason
-            };
-            await repository.SaveProtectiveStopAsync(stop, ct);
-            http.RequestServices.GetService<ProtectiveStopWorker>()?.TriggerSoon();
-            return Results.Ok(new { stopId = stop.StopId, symbol, quantity, trigger = stop.StopTrigger, limit });
+            var outcome = await ProtectHoldingAsync(http.RequestServices, body, http.User.Identity?.Name ?? "owner", "the dashboard", ct);
+            return Results.Json(outcome.Body, statusCode: outcome.HttpStatus);
         }).RequireAuthorization("TradingRiskManager");
 
         // Position plans (plan step 9): the owner's protection plan per held position. Writes name the version they read.
@@ -511,5 +466,70 @@ public sealed partial class TradingCoreEndpoints
                 }
             }));
 
+    }
+
+    /// <summary>What protecting a holding did: the HTTP status and body the route returns, and whether a stop was set.</summary>
+    public sealed record ProtectHoldingOutcome(int HttpStatus, object Body, bool Accepted, string? StopId, string Message);
+
+    /// <summary>
+    /// Sets a protective stop on a held stock (P0): the route <c>POST /protective-stops</c>, and the owner approving a
+    /// suggested stop from the phone (premium, 2026-12-01). Quantity defaults to every share no active stop covers; the limit to
+    /// the position plan's offset. Refuses an unread account, a fully covered holding, and a trigger at or above the price.
+    /// </summary>
+    /// <param name="from">Where it was set from, for the stop's reason ("the dashboard", "the phone").</param>
+    public static async Task<ProtectHoldingOutcome> ProtectHoldingAsync(IServiceProvider services, ProtectHoldingRequest body,
+        string who, string from, CancellationToken ct)
+    {
+        static ProtectHoldingOutcome No(int status, string error, string message) =>
+            new(status, new { error, message }, false, null, message);
+
+        var repository = services.GetRequiredService<ITradingRepository>();
+        var reconciliation = services.GetRequiredService<TradingReconciliationState>();
+        var options = services.GetRequiredService<IOptions<TradingAgentOptions>>();
+        var symbol = (body.Symbol ?? "").Trim().ToUpperInvariant();
+        if (symbol.Length == 0 || body.Trigger is not > 0)
+            return No(400, "invalid", "A symbol and a positive trigger are required.");
+        var snapshot = reconciliation.Current;
+        if (!snapshot.Supported || !snapshot.Healthy)
+            return No(409, "account_unread", "The account could not be read just now, so nothing was set. Try again shortly.");
+        var held = (int)Math.Floor(snapshot.Positions.Where(p => p.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)).Sum(p => p.Quantity));
+        var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+            .Where(s => s.State == "active" && s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)).ToList();
+        var free = held - stops.Sum(s => s.DesiredQuantity);
+        if (free <= 0)
+            return No(409, "covered", held <= 0 ? $"{symbol} is not held." : $"Every {symbol} share already has a stop.");
+        var quantity = body.Quantity is > 0 ? Math.Min(body.Quantity.Value, free) : free;
+
+        var plan = repository is IPositionPlanStore store ? await store.GetPositionPlanAsync(symbol, ct) : null;
+        var limit = body.Limit is > 0 ? body.Limit.Value : PositionPlans.LimitFor(body.Trigger.Value, plan, options.Value.StopLimitOffsetPct);
+        if (limit > body.Trigger)
+            return No(400, "invalid_levels", "The limit must be at or below the trigger.");
+        var last = services.GetService<CompositeLiveQuoteSource>() is { } quotes
+                   && (await quotes.GetQuotesAsync(ct)).Quotes.TryGetValue(symbol, out var q) ? q.Current : null;
+        if (last is > 0 && body.Trigger >= last)
+            return No(400, "above_price", $"A stop at {body.Trigger} is at or above the price {last}: it would sell at once.");
+
+        var now = DateTime.UtcNow;
+        var stop = new ProtectiveStop
+        {
+            StopId = Guid.NewGuid().ToString("N"),
+            Symbol = symbol,
+            StopTrigger = body.Trigger.Value,
+            StopLimit = limit,
+            DesiredQuantity = quantity,
+            Recurring = true,
+            State = "active",
+            StateReason = $"Set from {from} by {who} on {quantity} held share(s).",
+            OperatorOriginated = true,
+            // The request's own choice, else the stock's plan default (GAP 2), else off.
+            SellAtMarketIfMissed = PositionPlans.MarketIfMissed(body.SellAtMarketIfMissed, plan),
+            CreatedUtc = now,
+            FillConfirmedUtc = now,
+            Note = body.Reason
+        };
+        await repository.SaveProtectiveStopAsync(stop, ct);
+        services.GetService<ProtectiveStopWorker>()?.TriggerSoon();
+        return new(200, new { stopId = stop.StopId, symbol, quantity, trigger = stop.StopTrigger, limit }, true, stop.StopId,
+            $"A stop at {stop.StopTrigger} protects {quantity:N0} {symbol}.");
     }
 }

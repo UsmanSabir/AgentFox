@@ -13,14 +13,17 @@ public sealed record StopAdvice(string Kind, string Symbol, decimal Level, strin
 public sealed record MarketEvent(DateOnly Date, string Kind, string Title, string? Symbol = null);
 
 /// <summary>
-/// TRADE and INVESTMENT positions (plan step 11; owner values 2026-11-28). Pure, for tests; every output is a proposal or
-/// an alert, never an order.
+/// TRADE and INVESTMENT positions (plan step 11; owner values 2026-11-28, trails 2026-12-01). Pure, for tests; it computes
+/// levels and exits and places nothing. <see cref="PositionModeWorker"/> applies a stop level by itself when
+/// <c>AutoRaiseStops</c> is on, and the exit rules propose or arm as <c>ExitRulesAction</c> says.
 ///
 /// <list type="bullet">
-/// <item><b>TRADE</b>: initial stop 2 × ATR, break-even at +1.5R, trail 2.5 × ATR below the highest settled close; time
+/// <item><b>TRADE</b>: initial stop 2 × ATR, break-even at +1.5R, trail 3 × ATR below the highest settled close; time
 /// stop, relative-strength exit and volume climax on.</item>
-/// <item><b>INVESTMENT</b>: a catastrophic stop 15% below the highest weekly close, an exit proposal on a weekly close
-/// below the 40-week average, and thesis-break ALERTS only — no time stop, no relative-strength exit, no ATR trail.</item>
+/// <item><b>INVESTMENT</b>: a first stop 15% below the highest weekly close, then a 3.5 × ATR trail below the highest
+/// settled close; an exit proposal on a weekly close below the 40-week average, and thesis-break ALERTS only — no time
+/// stop, no relative-strength exit.</item>
+/// <item>A plan's own <see cref="PositionPlan.TrailAtrMultiple"/> replaces the mode's trail multiple, in either mode.</item>
 /// </list>
 ///
 /// <para>
@@ -141,7 +144,9 @@ public static class PositionModes
     /// <summary>
     /// The stop a position's mode would like, UP-ONLY: null unless it is above the current stop (or there is none) and
     /// still below the last close. TRADE: with no stop, entry − 2 × ATR; with one, the higher of break-even (once the
-    /// highest close reached +1.5R) and highest close − 2.5 × ATR. INVESTMENT: the catastrophic level.
+    /// highest close reached +1.5R) and highest close − 3 × ATR. INVESTMENT: with no stop, the catastrophic level; with
+    /// one, highest close − 3.5 × ATR (the catastrophic level when that multiple is 0, or when no ATR can be read). A plan's
+    /// <see cref="PositionPlan.TrailAtrMultiple"/> replaces either multiple.
     ///
     /// <para>With NO stop, when the mode's rule gives nothing below the price, the fallback (<see cref="FallbackStop"/>,
     /// owner 2026-11-29) still proposes a level, so every unprotected holding gets one.</para>
@@ -223,8 +228,22 @@ public static class PositionModes
             if (best is null || level > best.Level) best = new StopAdvice(kind, symbol, level, reason);
         }
 
+        var high = Math.Max(highestClose ?? lastClose, lastClose);
+        void Trail(decimal multiple, decimal atrValue) =>
+            Consider("trail", high - multiple * atrValue,
+                $"{multiple:0.##} × ATR ({atrValue:0.##}) below {symbol}'s highest close {high:0.##}"
+                + (plan.TrailAtrMultiple is > 0 ? " (this stock's plan)" : ""));
+
         if (Effective(plan) == Investment)
         {
+            // An existing stop trails (owner, 2026-12-01); the first stop, an unreadable ATR, or a trail switched off (0)
+            // keep the catastrophic level.
+            var investmentTrail = plan.TrailAtrMultiple is > 0 ? plan.TrailAtrMultiple.Value : options.InvestmentMode.TrailAtrMultiple;
+            if (currentTrigger is not null && investmentTrail > 0 && atr14 is { } ia && ia > 0)
+            {
+                Trail(investmentTrail, ia);
+                return best;
+            }
             if (investmentLevel is { } level)
                 Consider("catastrophic", level, $"{options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct:0.#}% below "
                     + (plan.OpenedOn is { } o
@@ -244,12 +263,10 @@ public static class PositionModes
             return best;
         }
 
-        var high = Math.Max(highestClose ?? lastClose, lastClose);
         if (plan is { EntryPrice: { } entry, InitialStop: { } initial } && initial < entry
             && high >= entry + trade.BreakEvenAtR * (entry - initial))
             Consider("break-even", entry, $"{symbol}'s highest close {high:0.##} reached +{trade.BreakEvenAtR:0.#}R; the stop moves to the entry");
-        Consider("trail", high - trade.TrailAtrMultiple * atr,
-            $"{trade.TrailAtrMultiple:0.#} × ATR ({atr:0.##}) below {symbol}'s highest close {high:0.##}");
+        Trail(plan.TrailAtrMultiple is > 0 ? plan.TrailAtrMultiple.Value : trade.TrailAtrMultiple, atr);
         return best;
     }
 

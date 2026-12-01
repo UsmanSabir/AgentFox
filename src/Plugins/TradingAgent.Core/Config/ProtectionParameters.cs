@@ -57,6 +57,9 @@ public static class ProtectionParameters
 
         new("Exit rules", "ExitRulesAction", "Off / Propose / Act",
             "What a position plan's exit rules do when they fire: propose a sale you approve, or arm it.", "exitRulesAction"),
+        new("Exit rules", "AutoRaiseStops", "true / false",
+            "Raise the stops you set after each close to the level the position's mode gives, never lower. Off: the level is "
+            + "only suggested. The sale at the stop still follows ProtectiveStopAction.", "autoRaiseStops"),
 
         new("Exit rules", "CorporateActionStops", "Off / Propose / Act",
             "On an ex-date, propose (or make) the stop adjustment for a dividend or bonus; rights are only flagged."),
@@ -67,7 +70,8 @@ public static class ProtectionParameters
         new("Position modes", "TradeMode.InitialStopAtrMultiple", "× ATR14 below entry",
             "TRADE: the stop proposed when a position has none."),
         new("Position modes", "TradeMode.BreakEvenAtR", "R", "TRADE: the stop is proposed at the entry once the highest close reaches this."),
-        new("Position modes", "TradeMode.TrailAtrMultiple", "× ATR14 below the highest close", "TRADE: the trail, on settled closes, proposed up-only."),
+        new("Position modes", "TradeMode.TrailAtrMultiple", "× ATR14 below the highest close",
+            "TRADE: the trail, on settled closes, up-only (applied when AutoRaiseStops is on). A plan's Trail × ATR wins."),
         new("Position modes", "TradeMode.TimeStopWeeks", "weeks",
             "TRADE: no close at +1R within this many weeks is flagged; a plan's own wins. Empty = off."),
         new("Position modes", "TradeMode.RelativeStrengthExit", "true / false", "TRADE: the relative-strength exit against the KSE-100."),
@@ -76,7 +80,10 @@ public static class ProtectionParameters
         new("Position modes", "TradeMode.VolumeClimaxAdvMultiple", "× 20-session average volume", "Volume climax: the volume that can fire it."),
         new("Position modes", "TradeMode.VolumeClimaxExitPct", "% of the position", "Volume climax: the share proposed for sale."),
         new("Position modes", "InvestmentMode.CatastrophicBelowHighestWeeklyClosePct", "% below the highest weekly close",
-            "INVESTMENT: the catastrophic stop, proposed up-only."),
+            "INVESTMENT: the first stop (and every raise when InvestmentMode.TrailAtrMultiple is 0)."),
+        new("Position modes", "InvestmentMode.TrailAtrMultiple", "× ATR14 below the highest close",
+            "INVESTMENT: the trail for a holding that has a stop, up-only (applied when AutoRaiseStops is on). A plan's "
+            + "Trail × ATR wins. 0 = the catastrophic level instead."),
         new("Position modes", "StopFallback.BuyRateAtrMultiple", "× ATR14",
             "Fallback proposal for a stopless holding whose mode gives no level under the price: this far below the average buy rate."),
         new("Position modes", "StopFallback.MinAtrBelowClose", "× ATR14",
