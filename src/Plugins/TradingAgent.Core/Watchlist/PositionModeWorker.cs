@@ -259,6 +259,9 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                     });
                     var policy = services.GetService<TradingPolicyProvider>()?.Current().Version ?? "";
                     proposal = await repository.CreateProposalAsync(key, json, policy, ct);
+                    var created = DateTime.UtcNow;
+                    ProtectionRequests.Tell(services, new ProtectionRequest(ProtectionRequest.ExitSale, symbol, trim, limit, created,
+                        created.AddHours(Math.Max(1, options.Proposals.TtlHours)), proposal, PreEventRule, $"{what}; trim {pre.TradeTrimPct:0.#}%"), logger);
                 }
                 await RecordAsync(repository, PreEventRule, symbol, "hold", $"trim {trim} · {tightenText}", $"TRADE: {what}; proposal {proposal}.", ct, key);
                 await NotifyAsync($"📅 **{e.Title} ahead — {symbol}**\n• {what}.\n• Proposed: SELL {trim:N0} ({pre.TradeTrimPct:0.#}%), and {tightenText}.\n"

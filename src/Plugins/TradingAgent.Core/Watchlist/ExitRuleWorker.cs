@@ -43,6 +43,7 @@ public sealed class ExitRuleWorker : BackgroundService
     private readonly IUserNotifier? _notifier;
     private readonly ProtectionFeatures? _features;
     private readonly HashSet<string> _done = [];
+    private readonly IProtectionRequestObserver[] _requestObservers;
 
     /// <summary>The decision-log rule every exit outcome is written under (the Decision log's "Exit rule").</summary>
     internal const string LogRule = TradingTopics.ExitRule;
@@ -53,9 +54,10 @@ public sealed class ExitRuleWorker : BackgroundService
     public ExitRuleWorker(IServiceScopeFactory scopes, IMarketCalendar calendar, TradingReconciliationState reconciliation,
         PsxDataClient psx, CompositeLiveQuoteSource quotes, PluginConfigManager configs, TradingPolicyProvider policy,
         IOptions<TradingAgentOptions> options, ILogger<ExitRuleWorker> logger, IUserNotifier? notifier = null,
-        ProtectionFeatures? features = null)
+        ProtectionFeatures? features = null, IEnumerable<IProtectionRequestObserver>? requestObservers = null)
     {
         _features = features;
+        _requestObservers = requestObservers?.ToArray() ?? [];
         _scopes = scopes; _calendar = calendar; _reconciliation = reconciliation; _psx = psx; _quotes = quotes;
         _configs = configs; _policy = policy; _options = options; _logger = logger; _notifier = notifier;
     }
@@ -239,6 +241,9 @@ public sealed class ExitRuleWorker : BackgroundService
                 rationale = $"{exit.Rule}: {exit.Reason}"
             });
             var id = await repository.CreateProposalAsync($"exit-rule:{key}", json, _policy.Current().Version, ct);
+            var created = DateTime.UtcNow;
+            ProtectionRequests.Tell(_requestObservers, new ProtectionRequest(ProtectionRequest.ExitSale, exit.Symbol, quantity,
+                limit, created, created.AddHours(Math.Max(1, _options.Value.Proposals.TtlHours)), id, exit.Rule, exit.Reason), _logger);
             _logger.LogWarning("[ExitRules] Proposed selling {Qty} {Symbol} ({Rule}) as {Proposal}: {Why}",
                 quantity, exit.Symbol, exit.Rule, id, exit.Reason);
             await NotifyAsync($"📤 **Exit proposed — {exit.Symbol}**\n• {exit.Reason}\n"

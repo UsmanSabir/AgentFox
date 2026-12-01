@@ -47,6 +47,23 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
 
     public IReadOnlyDictionary<string, ProposedStop> Proposals => _proposals;
 
+    // Suggestions the owner declined, per symbol, for the PKT day they were declined (owner, 2026-12-01: a "no" on the phone
+    // holds for that day). Memory only, at most one per held symbol; a new day or a restart forgets them.
+    private readonly ConcurrentDictionary<string, DateOnly> _declined = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The owner declined the suggested stop for <paramref name="symbol"/>: it is withdrawn and not suggested again until the
+    /// next PKT day. True when a suggestion was there to withdraw.
+    /// </summary>
+    public bool Decline(string symbol)
+    {
+        _declined[symbol] = PsxTime.Today();
+        return _proposals.TryRemove(symbol, out _);
+    }
+
+    private bool DeclinedToday(string symbol, DateOnly today) =>
+        _declined.TryGetValue(symbol, out var day) && day == today;
+
     // The broker's average buy rates, read at most once per BuyRatesLife however often the page polls the report.
     private static readonly TimeSpan BuyRatesLife = TimeSpan.FromMinutes(10);
     private readonly SemaphoreSlim _buyRatesGate = new(1, 1);
@@ -236,6 +253,8 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
 
         foreach (var gone in _proposals.Keys.Where(k => !report.Holdings.Any(h => h.Symbol == k && ProtectionCoverage.NeedsStop(h))).ToList())
             _proposals.TryRemove(gone, out _);
+        foreach (var (symbol, day) in _declined.ToArray())
+            if (day != today) _declined.TryRemove(symbol, out _);
 
         using var scope = services.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
@@ -249,6 +268,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             // was removed again the same day gets its proposal back without a second alert (owner, 2026-11-29).
             var alertDue = !_alerted.Contains(key);
             if (!alertDue && _proposals.ContainsKey(h.Symbol)) continue;
+            if (DeclinedToday(h.Symbol, today)) continue;
 
             var plan = repository is IPositionPlanStore store ? await store.GetPositionPlanAsync(h.Symbol, ct) : null;
             plan ??= new PositionPlan { Symbol = h.Symbol };
@@ -270,6 +290,10 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             if (!alertDue) continue;
             _alerted.Add(key);
             alerted.Add(h.Symbol);
+            if (proposal is not null)
+                ProtectionRequests.Tell(services, new ProtectionRequest(ProtectionRequest.StopPlace, h.Symbol, proposal.Quantity,
+                    proposal.Trigger, proposal.ProposedUtc, ProtectionRequests.StopPlaceDeadline(DateTime.UtcNow), null, Rule,
+                    proposal.Reason), logger);
 
             var what = h.CoveredQuantity == 0
                 ? (h.Status == CoverageStatus.TakeProfitOnly ? "only take-profit sells are armed; nothing acts on a fall" : "nothing protects it")
