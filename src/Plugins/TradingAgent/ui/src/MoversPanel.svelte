@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onDestroy, untrack, type Snippet } from 'svelte';
   import {
     trading, MOVER_SCREENS, MOVER_SCREEN_LABELS,
     type MoverScreen, type MoversResponse, type SectorsResponse, type MoverRow
@@ -13,9 +13,11 @@
   interface Props {
     /** Clicking a row selects that symbol, so the chart pane follows the screen. */
     selected?: string | null;
+    active?: boolean;
+    symbolContent?: Snippet<[MoverRow]>;
   }
 
-  let { selected = $bindable(null) }: Props = $props();
+  let { selected = $bindable(null), active = true, symbolContent }: Props = $props();
 
   let screen: MoverScreen = $state('gainers');
   /**
@@ -39,8 +41,6 @@
    * panel nobody is looking at spends the broker's session on nothing.
    */
   let open = $state(false);
-  let loadedOnce = false;
-
   let data: MoversResponse | null = $state<MoversResponse | null>(null);
   let sectors: SectorsResponse | null = $state<SectorsResponse | null>(null);
   let loading = $state(false);
@@ -64,7 +64,7 @@
   ];
 
   async function load() {
-    if (disposed) return;
+    if (disposed || !open || !active) return;
     if (requestInFlight) {
       reloadRequested = true;
       return;
@@ -99,7 +99,7 @@
   }
 
   function scheduleNext() {
-    if (disposed || !open) return;
+    if (disposed || !open || !active) return;
     if (timer) clearTimeout(timer);
 
     const waitingForBroker = data?.available === false
@@ -115,25 +115,17 @@
     }, waitingForBroker ? WAITING_FOR_BROKER_MS : READY_REFRESH_MS);
   }
 
-  function toggle() {
-    open = !open;
-    if (!open) {
-      // Stop the refresh loop rather than let it keep firing behind a closed panel.
+  $effect(() => {
+    if (!open || !active) return;
+    untrack(() => {
+      loading = !data;
+      void load();
+    });
+    return () => {
       if (timer) clearTimeout(timer);
       timer = null;
-      return;
-    }
-    if (loadedOnce) {
-      // Reopening shows the last snapshot immediately and refreshes behind it, so the panel is never
-      // blank on a re-open.
-      scheduleNext();
-      load();
-      return;
-    }
-    loadedOnce = true;
-    loading = true;
-    load();
-  }
+    };
+  });
 
   function pick(newScreen: MoverScreen) {
     if (newScreen === screen) return;
@@ -141,9 +133,6 @@
     loading = true;
     load();
   }
-
-  // Deliberately does NOT load on mount: see `open`. The first fetch happens when someone opens it.
-  onMount(() => {});
 
   onDestroy(() => {
     disposed = true;
@@ -209,7 +198,7 @@
 
 <div class="panel" class:collapsed={!open}>
   <header>
-    <button class="disclose" onclick={toggle} aria-expanded={open}
+    <button class="disclose" onclick={() => open = !open} aria-expanded={open}
             title={open ? 'Collapse Market Movers' : 'Expand Market Movers'}>
       <ChevronRight size={14} class={open ? 'turned' : ''} />
       <h3><Activity size={16} /> Market Movers</h3>
@@ -316,6 +305,7 @@
         No symbol matched. {isClosed ? 'The market has not traded in this session.' : 'Try widening the filters.'}
       </p>
     {:else}
+      <div class="results">
       <table>
         <thead>
           <tr>
@@ -332,7 +322,11 @@
             {@const flags = caveats(row)}
             <tr class:selected={selected === row.symbol} onclick={() => selected = row.symbol}>
               <td>
-                <span class="sym">{row.symbol}</span>
+                {#if symbolContent}
+                  {@render symbolContent(row)}
+                {:else}
+                  <span class="sym">{row.symbol}</span>
+                {/if}
                 <span class="name">{row.name ?? ''}</span>
                 {#if row.sector}<span class="sector-tag">{row.sector}</span>{/if}
                 {#if flags.length}
@@ -352,6 +346,7 @@
           {/each}
         </tbody>
       </table>
+      </div>
     {/if}
   {/if}
 {/if}
@@ -405,6 +400,7 @@
   .sector .name { font-weight: 600; }
   .sector.pos .pct { color: #16a34a; } .sector.neg .pct { color: #dc2626; }
 
+  .results { min-width: 0; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; margin-top: .5rem; font-size: .8rem; }
   th { text-align: left; color: var(--text-2); font-weight: 500; font-size: .7rem;
        text-transform: uppercase; letter-spacing: .03em; padding: .35rem .4rem; }

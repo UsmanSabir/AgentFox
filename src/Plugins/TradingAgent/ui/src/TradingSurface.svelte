@@ -120,6 +120,8 @@
      */
     priceAlertsHost?: { open: (symbol: string, target: number, direction: 'above' | 'below') => void | Promise<void> } | null;
     showSideNavigation?: boolean;
+    /** The workstation can place Movers in an edition-owned panel. */
+    showMovers?: boolean;
     navigationItems?: SectionNavigationItem[];
     archiveAvailable?: boolean;
     /** Selected stock; drives the chart pane. */
@@ -134,6 +136,7 @@
     portfolioHeaderAction = null,
     priceAlertsHost = null,
     showSideNavigation = true,
+    showMovers = true,
     navigationItems = defaultNavigationItems,
     archiveAvailable = $bindable(false),
     selectedSymbol = $bindable(null)
@@ -742,18 +745,15 @@
 
                     {/snippet}
             </WorkspacePanel>
-    <WorkspacePanel {workspace} id="movers">
-    <div class="section-heading compact section-anchor" id="trading-movers">
-      <div><span class="eyebrow">Market</span><h2>Today&#39;s movers</h2></div>
-      <p>Whole-market screens from the AHL analytics snapshot. Click a row to chart it.</p>
-    </div>
-
-    <!-- Placed above the automation section because it is the "what should I be looking at" step
-         that precedes reviewing triggers. Selecting a row drives the same selectedSymbol the
-         watchlist and chart already share, so the screen feeds the chart without extra wiring. -->
-    <MoversPanel bind:selected={selectedSymbol} />
-
-    </WorkspacePanel>
+    {#if showMovers}
+      <WorkspacePanel {workspace} id="movers">
+        <div class="section-heading compact section-anchor" id="trading-movers">
+          <div><span class="eyebrow">Market</span><h2>Today&#39;s movers</h2></div>
+          <p>Whole-market screens from the AHL analytics snapshot. Click a row to chart it.</p>
+        </div>
+        <MoversPanel bind:selected={selectedSymbol} />
+      </WorkspacePanel>
+    {/if}
     {#if !workspace}
     <div class="section-heading compact section-anchor" id="trading-automation">
       <div><span class="eyebrow">Automation</span><h2>Orders &amp; signals</h2></div>
