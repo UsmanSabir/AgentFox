@@ -23,7 +23,8 @@ namespace TradingAgent.Watchlist;
 /// <list type="bullet">
 /// <item><b>Stop raises</b> (<see cref="PositionModes.AdviseStop"/>): the level the position's mode would like, up-only.
 /// With <c>AutoRaiseStops</c> on (the default, owner 2026-12-01) every stop a person set is RAISED to it by itself
-/// (<see cref="StopAutoRaise"/>), written to the decision log and told in one message per pass. A strategy's stop, or
+/// (<see cref="StopAutoRaise"/>), written to the decision log and told in one message per pass. One still being replaced
+/// by an earlier raise is retried on later passes of the day, silently, until that replacement finishes. A strategy's stop, or
 /// every stop with the setting off, is only advised: logged and alerted, applied by a person with the stop-move endpoint.</item>
 /// <item><b>Pre-event</b>: <see cref="PreEventOptions.TradingDaysBefore"/> trading days before an SBP MPS, a budget, an
 /// IMF review (from <c>macro-events.yaml</c>) or a held company's results (board meetings from the analytics feed).
@@ -48,6 +49,8 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
     private DateOnly? _advisedFor;
     /// <summary>The PKT day whose earlier advice and pre-event alerts were read back from the decision log.</summary>
     private DateOnly? _restoredFor;
+    /// <summary>Stocks whose raise waited on an earlier one still being replaced; retried each pass of the same day.</summary>
+    private HashSet<string> _waiting = new(StringComparer.OrdinalIgnoreCase);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -84,7 +87,8 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
             : new Dictionary<string, PositionPlan>(StringComparer.OrdinalIgnoreCase);
         var open = await repository.GetProtectiveStopsAsync(openOnly: true, ct);
         var stops = open.Where(s => s.State == "active").ToList();
-        var raisable = AutoRaise(options) ? StopAutoRaise.Raisable(open) : [];
+        var autoRaise = AutoRaise(options);
+        var raisable = autoRaise ? StopAutoRaise.Raisable(open) : [];
         var raisedLines = new List<string>();
         await RestoreAsync(repository, today, ct);
 
@@ -97,9 +101,13 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
 
         var advice = new List<StopAdvice>();
         var settledDay = today;
-        if (_advisedFor != settledDay)
+        // Every holding once per settled day; after that only the stocks whose raise waited on an earlier one.
+        var symbols = _advisedFor != settledDay ? held.Keys.ToList() : _waiting.Where(held.ContainsKey).ToList();
+        if (symbols.Count == 0) _waiting.Clear();
+        else
         {
-            foreach (var symbol in held.Keys)
+            var waiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var symbol in symbols)
             {
                 var plan = saved.GetValueOrDefault(symbol) ?? new PositionPlan { Symbol = symbol };
                 var reading = await ReadAsync(symbol);
@@ -155,6 +163,17 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                     }
                 }
 
+                // A stop a person set that is still being replaced by an earlier raise is raised on a later pass, once
+                // that link finishes; telling it as "advice only, nothing was changed" was wrong (magma, 2026-12-02).
+                if (autoRaise && (mine.Count > 0 || StopAutoRaise.WaitingOnReplacement(open, symbol, a.Level)))
+                {
+                    if (!_waiting.Contains(symbol))
+                        logger.LogWarning("[PositionModes] {Symbol}: raise to {Level} waits for the stop's previous replacement to finish; tried again next pass.",
+                            symbol, a.Level);
+                    waiting.Add(symbol);
+                    continue;
+                }
+
                 if (_lastAdvised.TryGetValue(symbol, out var before) && before == a.Level) continue;   // said already
                 _lastAdvised[symbol] = a.Level;
                 advice.Add(a);
@@ -166,9 +185,13 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                     + "_Advice only: nothing was changed. Apply it from the stop, or leave the stop where it is._");
             }
             _advisedFor = settledDay;
+            _waiting = waiting;
+            // The stop worker retires the replaced rows (with the market shut, those that never reached the broker),
+            // which is what lets a waiting raise through on the next pass.
+            if (raisedLines.Count > 0 || waiting.Count > 0)
+                services.GetService<ProtectiveStopWorker>()?.TriggerSoon();
             if (raisedLines.Count > 0)
             {
-                services.GetService<ProtectiveStopWorker>()?.TriggerSoon();
                 var atStop = ProtectiveStopActionSetting.Of(services.GetService<ProtectiveStopActionSetting>()) switch
                 {
                     ProtectiveStopAction.Ask => "you are asked to approve the sale",

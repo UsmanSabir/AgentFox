@@ -8,7 +8,7 @@ using TradingAgent.Risk;
 
 namespace AgentFox.ChannelTests;
 
-/// <summary>The daily loss limit (plan step 8; owner: 3%, on by default, user-overridable, auto-reset next session).</summary>
+/// <summary>The daily loss limit (plan step 8; off by default, user-overridable, auto-reset next session).</summary>
 [TestClass]
 public sealed class DailyLossTests
 {
@@ -66,7 +66,12 @@ public sealed class DailyLossTests
     }
 
     [TestMethod]
-    public void TheDefaultIsThreePercent() => Assert.AreEqual(3m, new TradingAgentOptions().DailyLossLimitPct);
+    public void BothLimitsDefaultToOff()
+    {
+        var options = new TradingAgentOptions();
+        Assert.AreEqual(0m, options.DailyLossLimitPct);
+        Assert.AreEqual(0m, options.DailyLossLimitPkr);
+    }
 
     // ── The guard ─────────────────────────────────────────────────────────────
 

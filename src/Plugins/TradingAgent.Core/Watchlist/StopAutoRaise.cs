@@ -28,6 +28,21 @@ public static class StopAutoRaise
     }
 
     /// <summary>
+    /// Whether a stop a person set on <paramref name="symbol"/> would take <paramref name="level"/> but is mid-replacement
+    /// (it, or the stop it replaces, is still being retired), so <see cref="Raisable"/> left it out. Such a stop is raised
+    /// on a later pass once the link finishes; it must not be reported as "advice only". Measured 2026-12-02, magma.
+    /// </summary>
+    public static bool WaitingOnReplacement(IReadOnlyList<ProtectiveStop> open, string symbol, decimal level)
+    {
+        var raisable = Raisable(open).Select(s => s.StopId).ToHashSet(StringComparer.Ordinal);
+        return open.Any(s => s is { State: "active", OperatorOriginated: true }
+                             && s.TrailAtrMultiple is not > 0m
+                             && s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)
+                             && s.StopTrigger < level
+                             && !raisable.Contains(s.StopId));
+    }
+
+    /// <summary>
     /// The row that replaces <paramref name="head"/> at <paramref name="trigger"/>: only the level moves, everything else
     /// is carried. "Sell at market if missed" is turned ON unless the stock's plan says off (owner, 2026-12-01: a moved stop
     /// is a trailing stop, and a trailing stop that strands on a gap protects nothing); a stop already on keeps it.

@@ -523,7 +523,18 @@ public sealed class ProtectiveStopWorker
         // still right; the reason was pointing at the wrong file, which is worse than no reason for
         // anyone trying to find where a stop's trigger is actually judged.
         var market = _calendar.GetStatus();
-        if (!market.IsOpen) return;
+        if (!market.IsOpen)
+        {
+            // The one thing a shut-market pass does: close a replaced stop that never reached the broker. It has no
+            // order to cancel, so nothing about it waits for the venue — but left open until the bell, it blocked the
+            // next automatic raise of its successor all night ("one link at a time", StopAutoRaise). Measured
+            // 2026-12-02, magma: fifteen stops raised after the close were still mid-replacement at 09:18, and the
+            // morning's raise was sent as advice instead.
+            var closed = await RetireUnplacedSupersededAsync(repository, stops, ct);
+            if (closed > 0)
+                _logger.LogInformation("[ProtectiveStops] Market shut: closed {Count} replaced stop(s) that never reached the broker.", closed);
+            return;
+        }
         _lastPassUtc = DateTime.UtcNow;
 
         // A halt is inside the calendar's session, so the calendar alone kept this worker trying: every attempt was
@@ -2299,6 +2310,26 @@ public sealed class ProtectiveStopWorker
             + $"• {result.Message}\n"
             + "_The position is protected by both stops meanwhile — retrying automatically. If this "
             + "persists, cancel the old order manually._");
+    }
+
+    /// <summary>
+    /// Closes every replaced stop that never had an order at the broker (no <see cref="ProtectiveStop.LastOrderNo"/>),
+    /// with the same reason <see cref="RetireSupersededAsync"/> gives one. Safe with the market shut because no broker
+    /// call is involved; a row that DID place an order still waits for an open pass, which reads the book and cancels.
+    /// Returns how many it closed.
+    /// </summary>
+    internal static async Task<int> RetireUnplacedSupersededAsync(
+        ITradingRepository repository, IReadOnlyList<ProtectiveStop> stops, CancellationToken ct)
+    {
+        var closed = 0;
+        foreach (var stop in stops.Where(s => s.State == "superseded_pending_cancel" && s.LastOrderNo is not { Length: > 0 }))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (await CloseSupersededAsync(repository, stop,
+                    "Superseded before any native order was placed for it; nothing to cancel.", ct))
+                closed++;
+        }
+        return closed;
     }
 
     /// <summary>
