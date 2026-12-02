@@ -236,12 +236,74 @@ public sealed partial class TradingCoreEndpoints
         // reads it once per page; an older agent without this route is read as off.
         // stopAction is the EFFECTIVE value (Place whenever the features are off), so the page never shows a choice that
         // is not in force; stopActionSetting is the Settings key the page writes.
-        trading.MapGet("/protection/features", (ProtectionFeatures features, ProtectiveStopActionSetting stopAction) =>
+        trading.MapGet("/protection/features", (ProtectionFeatures features, ProtectiveStopActionSetting stopAction, HttpContext http) =>
             Results.Ok(new
             {
                 enabled = features.Enabled, setting = ProtectionFeatures.SettingKey,
-                stopAction = stopAction.Current.ToString(), stopActionSetting = ProtectiveStopActionSetting.SettingKey
+                stopAction = stopAction.Current.ToString(), stopActionSetting = ProtectiveStopActionSetting.SettingKey,
+                autoProtect = StopAutoProtect.IsOn(http.RequestServices), autoProtectSetting = StopAutoProtect.SettingKey
             }));
+
+        // "Protect: All / None" (owner, 2026-12-02), the Protection page's header. All turns auto-protect on, brings back every
+        // stock a removed stop had left out of it, and runs a pass now, so every holding gets its stop at once. None turns it
+        // off and removes every stop (confirm: true is required, since it leaves every holding unprotected); a stop being
+        // replaced is left to the stop worker, which retires it once its successor is gone.
+        trading.MapPost("/protection/auto-protect", async (AutoProtectRequest body, HttpContext http, PluginConfigManager configs,
+            ITradingRepository repository, IMarketCalendar calendar, IBrokerOrderCanceller canceller,
+            ILogger<TradingCoreEndpoints> logger, CancellationToken ct) =>
+        {
+            var mode = (body.Mode ?? "").Trim().ToLowerInvariant();
+            if (mode is not ("all" or "none"))
+                return Results.BadRequest(new { error = "invalid_mode", message = "mode is all or none." });
+            var who = http.User.Identity?.Name ?? "owner";
+            var watch = http.RequestServices.GetService<ProtectionCoverageWatch>();
+
+            if (mode == "all")
+            {
+                await configs.MergeConfigAsync("trading-agent", new Dictionary<string, object?> { [StopAutoProtect.SettingKey] = true });
+                var restored = new List<string>();
+                if (repository is IPositionPlanStore store)
+                    foreach (var plan in (await store.GetPositionPlansAsync(ct)).Where(p => p.AutoProtect == false))
+                        if (await store.TrySavePositionPlanAsync(plan with { AutoProtect = null, UpdatedBy = who }, plan.Version, ct) is not null)
+                            restored.Add(plan.Symbol);
+                watch?.ForgetDeclines();
+                var pass = watch is null ? null : await watch.RunPassAsync(ct);
+                logger.LogWarning("[Protection] Protect: All by {Who}. Auto-protect on; {Restored} stock(s) back in it; {Done} stop(s) set or resized now.",
+                    who, restored.Count, pass?.AutoProtected.Count ?? 0);
+                return Results.Ok(new
+                {
+                    autoProtect = true, restored, changes = pass?.AutoProtected ?? [],
+                    message = pass is null ? "Auto-protect is on."
+                        : pass.AutoProtected.Count > 0 ? $"Auto-protect is on. {pass.AutoProtected.Count} stop(s) set or resized now."
+                        : "Auto-protect is on. Every holding it can protect already has its stop."
+                });
+            }
+
+            var stops = (await repository.GetProtectiveStopsAsync(openOnly: true, ct))
+                .Where(s => s.State is "active" or "pending_fill").ToList();
+            if (body.Confirm != true)
+                return Results.BadRequest(new
+                {
+                    error = "confirm",
+                    count = stops.Count,
+                    message = $"This removes {stops.Count} stop(s) and turns auto-protect off: nothing will protect your holdings. Confirm to go ahead."
+                });
+            await configs.MergeConfigAsync("trading-agent", new Dictionary<string, object?> { [StopAutoProtect.SettingKey] = false });
+            var stillResting = 0;
+            foreach (var stop in stops)
+            {
+                var (resting, note) = await DisarmProtectiveStopAsync(stop, repository, calendar, canceller, logger, ct);
+                if (resting && note?.Contains("confirmed cancelled", StringComparison.Ordinal) != true) stillResting++;
+            }
+            logger.LogWarning("[Protection] Protect: None by {Who}. Auto-protect off; {Count} stop(s) removed.", who, stops.Count);
+            return Results.Ok(new
+            {
+                autoProtect = false, removed = stops.Count, stillResting,
+                message = stillResting > 0
+                    ? $"Auto-protect is off and {stops.Count} stop(s) were removed. {stillResting} order(s) could not be confirmed cancelled at the broker and may rest until the close."
+                    : $"Auto-protect is off and {stops.Count} stop(s) were removed."
+            });
+        }).RequireAuthorization("TradingRiskManager");
 
         // Every protection parameter as it is NOW (gap review GAP 3, owner 2026-11-30): the catalog with each one's current
         // value, and whether Settings set it. Read only: switching a rule stays an owner decision, rule by rule.
@@ -531,5 +593,77 @@ public sealed partial class TradingCoreEndpoints
         services.GetService<ProtectiveStopWorker>()?.TriggerSoon();
         return new(200, new { stopId = stop.StopId, symbol, quantity, trigger = stop.StopTrigger, limit }, true, stop.StopId,
             $"A stop at {stop.StopTrigger} protects {quantity:N0} {symbol}.");
+    }
+
+    /// <summary>
+    /// Disarms one stop (the route <c>DELETE /protective-stops/{id}</c>, and "Protect: None"): its order is cancelled best
+    /// effort, the row closes whatever the broker says, and its local backstop goes with it. Returns whether an order was
+    /// resting today, and what the cancel said (null when there was nothing to cancel).
+    /// </summary>
+    public static async Task<(bool RestingToday, string? CancelNote)> DisarmProtectiveStopAsync(ProtectiveStop stop,
+        ITradingRepository repository, IMarketCalendar calendar, IBrokerOrderCanceller canceller, ILogger logger, CancellationToken ct)
+    {
+        var restingToday = stop.State == "active"
+                           && stop.LastPlacedSessionDate == DateOnly.FromDateTime(calendar.GetStatus().PktNow)
+                           && stop.PlacedQuantity > 0;
+
+        // Best-effort broker-side cancel before closing the row. Unlike an automated supersede, this never blocks on the
+        // result: the operator asked to disarm, and refusing that because a cancel could not be confirmed would trap them
+        // with a stop they explicitly want gone.
+        string? cancelNote = null;
+        if (restingToday && stop.LastOrderNo is { Length: > 0 } orderNo)
+        {
+            try
+            {
+                var result = await canceller.CancelOrderAsync(orderNo, ct);
+                cancelNote = result.Gone
+                    ? $"Broker order {orderNo} confirmed cancelled."
+                    : $"Broker order {orderNo} could NOT be confirmed cancelled: {result.Message} " +
+                      "It may still be resting until the exchange clears it at the close.";
+                if (!result.Gone)
+                    logger.LogWarning(
+                        "[ProtectiveStops] {StopId} ({Symbol}) disarmed but broker order {OrderNo} was not confirmed cancelled: {Message}",
+                        stop.StopId, stop.Symbol, orderNo, result.Message);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                cancelNote = $"Broker order {orderNo} cancel attempt failed: {ex.Message} " +
+                             "It may still be resting until the exchange clears it at the close.";
+                logger.LogWarning(ex, "[ProtectiveStops] {StopId} ({Symbol}) disarmed but cancelling broker order {OrderNo} threw.",
+                    stop.StopId, stop.Symbol, orderNo);
+            }
+        }
+
+        await repository.TrySetProtectiveStopStateAsync(stop.StopId, stop.State, "closed", "Disarmed by the operator.", ct);
+        if (stop.LocalBackstopArmedId is { } backstopId)
+            await repository.TrySetArmedOrderStateAsync(backstopId, "armed", "cancelled",
+                "The protective stop it backed was disarmed by the operator.", ct: ct);
+
+        logger.LogWarning("[ProtectiveStops] {StopId} ({Symbol}) disarmed. Native order resting today: {Resting}.",
+            stop.StopId, stop.Symbol, restingToday);
+        return (restingToday, cancelNote);
+    }
+
+    /// <summary>
+    /// After a person removed a stop: when auto-protect is on and <paramref name="symbol"/> has no open stop left, its plan is
+    /// marked <see cref="PositionPlan.AutoProtect"/> false so the next pass does not put the stop straight back. True when it
+    /// was marked.
+    /// </summary>
+    public static async Task<bool> LeaveOutOfAutoProtectAsync(IServiceProvider services, ITradingRepository repository, string symbol,
+        CancellationToken ct)
+    {
+        if (!StopAutoProtect.IsOn(services) || repository is not IPositionPlanStore store) return false;
+        if ((await repository.GetProtectiveStopsAsync(openOnly: true, ct)).Any(s =>
+                s.State != "superseded_pending_cancel" && s.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase)))
+            return false;
+        var key = symbol.Trim().ToUpperInvariant();
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var plan = await store.GetPositionPlanAsync(key, ct);
+            if (plan?.AutoProtect == false) return true;
+            var next = (plan ?? new PositionPlan { Symbol = key }) with { AutoProtect = false, UpdatedBy = "auto-protect" };
+            if (await store.TrySavePositionPlanAsync(next, plan?.Version ?? 0, ct) is not null) return true;
+        }
+        return false;
     }
 }

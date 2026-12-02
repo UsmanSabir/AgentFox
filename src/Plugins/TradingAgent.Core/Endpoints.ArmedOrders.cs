@@ -228,6 +228,7 @@ public sealed partial class TradingCoreEndpoints
         // closes the stop only once the cancel is confirmed. See WorkingOrderCancellationService.
         trading.MapDelete("/protective-stops/{stopId}", async (
             string stopId,
+            HttpContext http,
             ITradingRepository repository,
             IMarketCalendar calendar,
             IBrokerOrderCanceller canceller,
@@ -244,59 +245,21 @@ public sealed partial class TradingCoreEndpoints
                     message = "No open protective stop with that id."
                 });
 
-            var restingToday = stop.State == "active"
-                               && stop.LastPlacedSessionDate == DateOnly.FromDateTime(calendar.GetStatus().PktNow)
-                               && stop.PlacedQuantity > 0;
+            var (restingToday, cancelNote) = await DisarmProtectiveStopAsync(stop, repository, calendar, canceller, logger, ct);
 
-            // Best-effort broker-side cancel before closing the row. Unlike an automated supersede,
-            // this never blocks on the result: the operator asked to disarm, and refusing that because
-            // a cancel could not be confirmed would trap them with a stop they explicitly want gone.
-            string? cancelNote = null;
-            if (restingToday && stop.LastOrderNo is { Length: > 0 } orderNo)
-            {
-                try
-                {
-                    var result = await canceller.CancelOrderAsync(orderNo, ct);
-                    cancelNote = result.Gone
-                        ? $"Broker order {orderNo} confirmed cancelled."
-                        : $"Broker order {orderNo} could NOT be confirmed cancelled: {result.Message} " +
-                          "It may still be resting until the exchange clears it at the close.";
-                    if (!result.Gone)
-                        logger.LogWarning(
-                            "[ProtectiveStops] {StopId} ({Symbol}) disarmed but broker order {OrderNo} " +
-                            "was not confirmed cancelled: {Message}",
-                            stopId, stop.Symbol, orderNo, result.Message);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    cancelNote = $"Broker order {orderNo} cancel attempt failed: {ex.Message} " +
-                                 "It may still be resting until the exchange clears it at the close.";
-                    logger.LogWarning(ex,
-                        "[ProtectiveStops] {StopId} ({Symbol}) disarmed but cancelling broker order " +
-                        "{OrderNo} threw.", stopId, stop.Symbol, orderNo);
-                }
-            }
-
-            await repository.TrySetProtectiveStopStateAsync(
-                stopId, stop.State, "closed", "Disarmed by the operator.", ct);
-
-            if (stop.LocalBackstopArmedId is { } backstopId)
-                await repository.TrySetArmedOrderStateAsync(
-                    backstopId, "armed", "cancelled",
-                    "The protective stop it backed was disarmed by the operator.", ct: ct);
-
-            logger.LogWarning(
-                "[ProtectiveStops] {StopId} ({Symbol}) disarmed. Native order resting today: {Resting}.",
-                stopId, stop.Symbol, restingToday);
+            // Auto-protect would put a removed stop straight back on its next pass, so removing a stock's LAST stop while it
+            // is on also leaves that stock out of it (owner, 2026-12-02), until "Protect: All" or its plan says otherwise.
+            var leftAlone = await LeaveOutOfAutoProtectAsync(http.RequestServices, repository, stop.Symbol, ct);
 
             return Results.Ok(new
             {
                 stopId,
                 state = "closed",
                 brokerOrderStillResting = restingToday,
-                message = cancelNote is not null
+                message = (cancelNote is not null
                     ? $"This system will no longer manage the stop. {cancelNote}"
-                    : "Disarmed. No native stop was resting at the broker for this session."
+                    : "Disarmed. No native stop was resting at the broker for this session.")
+                    + (leftAlone ? $" Auto-protect now leaves {stop.Symbol} alone; Protect: All on the Protection page brings it back." : "")
             });
         }).RequireAuthorization("TradingAnalyst");
 
