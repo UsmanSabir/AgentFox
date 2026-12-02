@@ -16,7 +16,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 |---|---|---|---|---|
 | `TradingStop` | `Off` | Off / EntriesOff / FullStop | `tradingStop` | EntriesOff refuses buys and keeps every sell (stops, take-profits, exits) working; FullStop sends nothing. |
 | `KillSwitch` | `false` | true / false | `killSwitch` | Legacy emergency stop: true is FullStop. |
-| `DailyLossLimitPct` | `3` | % of start-of-day value | `dailyLossLimitPct` | The day's loss at which new buys switch off until the next session. 0 = off. |
+| `DailyLossLimitPct` | `0` | % of start-of-day value | `dailyLossLimitPct` | The day's loss at which new buys switch off until the next session. 0 = off. |
 | `DailyLossLimitPkr` | `0` | PKR | `dailyLossLimitPkr` | The same as an amount; the first limit reached applies. 0 = off. |
 
 ## Protective stops

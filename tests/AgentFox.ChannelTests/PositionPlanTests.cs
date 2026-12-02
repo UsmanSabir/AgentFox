@@ -94,7 +94,7 @@ public sealed class PositionPlanTests
     public void EveryCatalogedParameterExistsAndHasADefault()
     {
         foreach (var p in ProtectionParameters.All) Assert.IsFalse(string.IsNullOrEmpty(ProtectionParameters.DefaultOf(p)), p.Path);
-        Assert.AreEqual("3", ProtectionParameters.DefaultOf(ProtectionParameters.All.Single(p => p.Path == "DailyLossLimitPct")));
+        Assert.AreEqual("0", ProtectionParameters.DefaultOf(ProtectionParameters.All.Single(p => p.Path == "DailyLossLimitPct")));
     }
 
     /// <summary>

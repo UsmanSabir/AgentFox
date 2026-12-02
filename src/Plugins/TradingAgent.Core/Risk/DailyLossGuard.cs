@@ -89,8 +89,8 @@ public static class DailyLoss
 }
 
 /// <summary>
-/// Switches ENTRIES off when the day's loss passes the limit, and back on at the next session (plan step 8; owner:
-/// 3% on by default, user-overridable, PKR optional, auto-reset next session).
+/// Switches ENTRIES off when the day's loss passes the limit, and back on at the next session (plan step 8;
+/// off by default, user-overridable, auto-reset next session).
 ///
 /// <para>
 /// Only entries: protective stops, take-profits and exits keep working, because a loss limit that also stopped the
