@@ -110,6 +110,30 @@ public sealed class OrphanedBackstopTests
     }
 
     [TestMethod]
+    public async Task A_shut_market_pass_closes_an_active_stop_its_successor_replaces()
+    {
+        // Measured 2026-12-02, magma: raises after the close left PRL with two ACTIVE stops (67.18 and its successor 67.21),
+        // both watched over the whole holding, until the next open pass.
+        var repository = NewRepository();
+        await repository.SaveArmedOrderAsync(Backstop("backstop1", "old"));
+        var old = Stop("old", "active", "backstop1");
+        var raised = Stop("raised", "active", null) with { StopTrigger = 81m, StopLimit = 80.5m, SupersedesStopId = "old" };
+        var placedOld = Stop("placedOld", "active", null) with { Symbol = "PRL", LastOrderNo = "0411XK9" };
+        var placedRaise = Stop("placedRaise", "active", null) with { Symbol = "PRL", StopTrigger = 81m, SupersedesStopId = "placedOld" };
+        foreach (var s in new[] { old, raised, placedOld, placedRaise }) await repository.SaveProtectiveStopAsync(s);
+
+        var closed = await ProtectiveStopWorker.RetireUnplacedSupersededAsync(repository, [old, raised, placedOld, placedRaise], default);
+
+        Assert.AreEqual(1, closed);
+        var stops = (await repository.GetProtectiveStopsAsync(openOnly: false)).ToDictionary(s => s.StopId);
+        Assert.AreEqual("closed", stops["old"].State, "never at the broker: nothing to cancel, the successor covers it");
+        Assert.AreEqual("active", stops["raised"].State);
+        Assert.AreEqual("active", stops["placedOld"].State, "one with a broker order waits for an open pass to cancel it");
+        var backstop = (await repository.GetArmedOrdersAsync(armedOnly: false)).Single(o => o.ArmedId == "backstop1");
+        Assert.AreEqual("cancelled", backstop.State);
+    }
+
+    [TestMethod]
     public void A_raise_at_or_above_the_newest_price_is_held_back()
     {
         // Measured 2026-12-02, magma: LUCK's trail 418.81 passed against the archived Dec 1 close 421.05, with LUCK at 417.
