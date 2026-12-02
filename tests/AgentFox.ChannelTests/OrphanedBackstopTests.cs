@@ -70,6 +70,46 @@ public sealed class OrphanedBackstopTests
     }
 
     [TestMethod]
+    public async Task A_shut_market_pass_closes_only_replaced_stops_that_never_reached_the_broker()
+    {
+        // Measured 2026-12-02, magma: stops raised after the close stayed mid-replacement until the next open, which
+        // blocked the morning's automatic raise. One that never placed an order has nothing to cancel and closes now;
+        // one that did waits for an open pass, which reads the book and cancels it.
+        var repository = NewRepository();
+        await repository.SaveArmedOrderAsync(Backstop("backstop1", "unplaced"));
+        var unplaced = Stop("unplaced", "superseded_pending_cancel", "backstop1");
+        var placed = Stop("placed", "superseded_pending_cancel", null) with { LastOrderNo = "0411XK7" };
+        var live = Stop("live", "active", null);
+        foreach (var s in new[] { unplaced, placed, live }) await repository.SaveProtectiveStopAsync(s);
+
+        var closed = await ProtectiveStopWorker.RetireUnplacedSupersededAsync(
+            repository, [unplaced, placed, live], default);   // the placed number as the ledger records it
+
+        Assert.AreEqual(1, closed);
+        var stops = (await repository.GetProtectiveStopsAsync(openOnly: false)).ToDictionary(s => s.StopId);
+        Assert.AreEqual("closed", stops["unplaced"].State);
+        Assert.AreEqual("superseded_pending_cancel", stops["placed"].State, "an order at the broker must be cancelled first");
+        Assert.AreEqual("active", stops["live"].State);
+        var backstop = (await repository.GetArmedOrdersAsync(armedOnly: false)).Single(o => o.ArmedId == "backstop1");
+        Assert.AreEqual("cancelled", backstop.State, "the closed row's backstop goes with it");
+    }
+
+    [TestMethod]
+    public void A_stop_still_being_replaced_is_waiting_not_advice_only()
+    {
+        var old = Stop("old", "superseded_pending_cancel", null) with { OperatorOriginated = true };
+        var head = Stop("head", "active", null) with { OperatorOriginated = true, StopTrigger = 85m, SupersedesStopId = "old" };
+
+        Assert.AreEqual(0, StopAutoRaise.Raisable([old, head]).Count, "one link at a time");
+        Assert.IsTrue(StopAutoRaise.WaitingOnReplacement([old, head], "thccl", 86m));
+        Assert.IsFalse(StopAutoRaise.WaitingOnReplacement([old, head], "THCCL", 85m), "already at the level");
+        Assert.IsFalse(StopAutoRaise.WaitingOnReplacement([head with { SupersedesStopId = null }], "THCCL", 86m),
+            "raisable now, so it is raised rather than waiting");
+        Assert.IsFalse(StopAutoRaise.WaitingOnReplacement([old, head with { OperatorOriginated = false }], "THCCL", 86m),
+            "a strategy's stop is advised, never raised");
+    }
+
+    [TestMethod]
     public async Task A_supersede_close_that_lost_the_race_leaves_the_backstop_alone()
     {
         // Another path already moved the row on. That path owns what happens to the backstop, so this
