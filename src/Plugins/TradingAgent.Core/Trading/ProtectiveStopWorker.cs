@@ -2329,6 +2329,26 @@ public sealed class ProtectiveStopWorker
                     "Superseded before any native order was placed for it; nothing to cancel.", ct))
                 closed++;
         }
+
+        // A replaced stop still ACTIVE: it only moves toward retirement in an open pass (its successor confirmed at the
+        // broker, or its own order gone), which never comes after hours, and never at all for a stop that is watched here
+        // (Ask me / Alert me). Measured 2026-12-02, magma: raises after the close left PRL and MEBL with two active stops
+        // each overnight, both watched over the whole holding, so a fall at the open could ask to sell it twice. One that
+        // never had an order at the broker has nothing to cancel, and its successor already covers the shares.
+        var byId = stops.ToDictionary(s => s.StopId, StringComparer.Ordinal);
+        foreach (var successor in stops.Where(s => s.State == "active"))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (successor.SupersedesStopId is not { Length: > 0 } id || !byId.TryGetValue(id, out var predecessor)
+                || predecessor.State != "active" || predecessor.LastOrderNo is { Length: > 0 })
+                continue;
+            if (!await repository.TrySetProtectiveStopStateAsync(predecessor.StopId, "active", "superseded_pending_cancel",
+                    $"Superseded by {successor.StopId} (new trigger {successor.StopTrigger}) with the market shut.", ct))
+                continue;
+            if (await CloseSupersededAsync(repository, predecessor with { State = "superseded_pending_cancel" },
+                    "Superseded before any native order was placed for it; nothing to cancel.", ct))
+                closed++;
+        }
         return closed;
     }
 
