@@ -97,9 +97,11 @@ public sealed class DailyLossTests
 
         /// <param name="withSwitch">Build the guard with the protection-features switch, as the host does (off by
         /// default). Without it the guard runs as it did before the switch existed.</param>
-        public Rig(bool withSwitch = false)
+        /// <param name="limitPct">The configured limit. 3% here, so the guard has something to trip on: the shipped default is
+        /// off (0) since 1d93a06, which these tests predate.</param>
+        public Rig(bool withSwitch = false, decimal limitPct = 3m)
         {
-            var options = Microsoft.Extensions.Options.Options.Create(new TradingAgentOptions());
+            var options = Microsoft.Extensions.Options.Options.Create(new TradingAgentOptions { DailyLossLimitPct = limitPct });
             Configs = new PluginConfigManager(Root, NullLogger<PluginConfigManager>.Instance);
             Policy = new TradingPolicyProvider(options, Configs);
             State.Update(new(true, true, "ok", DateTime.UtcNow) { Positions = [new("PPL", 100)], AvailableCashPkr = 0m });
@@ -224,6 +226,14 @@ public sealed class DailyLossTests
         rig.Prices.Quotes = new(StringComparer.OrdinalIgnoreCase);
         Assert.AreEqual("unknown", await rig.Guard.CheckAsync());
         Assert.AreEqual(TradingStopMode.Off, rig.Policy.Current().TradingStop);
+    }
+
+    [TestMethod]
+    public async Task WithTheShippedDefaultTheGuardIsOff()
+    {
+        using var rig = new Rig(limitPct: new TradingAgentOptions().DailyLossLimitPct);
+        rig.Price(80m);
+        Assert.AreEqual("off", await rig.Guard.CheckAsync(), "a 20% fall trips nothing until the owner sets a limit");
     }
 
     [TestMethod]

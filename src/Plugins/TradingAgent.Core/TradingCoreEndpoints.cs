@@ -317,3 +317,7 @@ public sealed record WatchlistPresetRequest(string? Mode);
 /// market regardless. Null or empty means every archived symbol.
 /// </summary>
 public sealed record CandleBackfillRequest(int? Years = null, IReadOnlyList<string>? Symbols = null);
+
+/// <summary>"Protect: All / None" (owner, 2026-12-02). <paramref name="Mode"/> is <c>all</c> or <c>none</c>; None needs
+/// <paramref name="Confirm"/>, since it removes every stop.</summary>
+public sealed record AutoProtectRequest(string? Mode, bool? Confirm = null);

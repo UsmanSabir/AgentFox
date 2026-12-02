@@ -40,6 +40,8 @@ public sealed record CoverageReport(
 public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<ProtectionCoverageWatch> logger) : BackgroundService
 {
     internal const string Rule = "coverage";
+    /// <summary>The decision-log rule for what auto-protect set or resized.</summary>
+    internal const string AutoRule = "auto-protect";
     private readonly ConcurrentDictionary<string, ProposedStop> _proposals = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _alerted = [];
     /// <summary>The PKT day whose already-reported holdings were read back from the decision log (once a day, and after a restart).</summary>
@@ -60,6 +62,9 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         _declined[symbol] = PsxTime.Today();
         return _proposals.TryRemove(symbol, out _);
     }
+
+    /// <summary>"Protect: All" overrides the day's declines: the owner has now asked for every holding to be protected.</summary>
+    public void ForgetDeclines() => _declined.Clear();
 
     private bool DeclinedToday(string symbol, DateOnly today) =>
         _declined.TryGetValue(symbol, out var day) && day == today;
@@ -90,7 +95,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         catch (OperationCanceledException) { return; }
         while (!stoppingToken.IsCancellationRequested)
         {
-            try { await RunOnceAsync(stoppingToken); }
+            try { await RunPassAsync(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             catch (Exception ex) { logger.LogWarning(ex, "[Coverage] Pass failed; trying again shortly."); }
             try { await Task.Delay(TimeSpan.FromMinutes(2), stoppingToken); }
@@ -240,14 +245,51 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         }
     }
 
+    /// <summary>The stop the watch suggests for the shares of <paramref name="h"/> nothing covers; null without settled prices.</summary>
+    private async Task<ProposedStop?> ProposeAsync(HoldingCoverage h, PositionPlan plan, TradingAgentOptions options, DateOnly today,
+        CancellationToken ct)
+    {
+        var reading = await PositionModeWorker.ReadSettledAsync(services, h.Symbol, logger, ct);
+        if (reading.Closes.Count == 0) return null;
+        var last = reading.Closes[^1].Close;
+        var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
+        var buyRates = await CachedBuyRatesAsync(ct);
+        decimal? buy = buyRates.TryGetValue(h.Symbol, out var rate) ? rate : null;
+        var level = PositionModes.InvestmentCatastrophicLevel(weekly, plan.OpenedOn,
+            options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, PositionModes.PeakCap(buy, last));
+        return PositionModes.AdviseStop(plan, currentTrigger: null, last, reading.Atr, null, level, options, buy) is { } a
+            ? new ProposedStop(h.Symbol, PositionModes.Effective(plan), a.Level,
+                PositionPlans.LimitFor(a.Level, plan, options.StopLimitOffsetPct), h.Held - h.CoveredQuantity, a.Reason, DateTime.UtcNow)
+            : null;
+    }
+
+    // Auto-protect refusals already logged today (day:symbol:reason), memory only, today's only: swept each pass.
+    private readonly HashSet<string> _autoRefused = [];
+
+    // One pass at a time: the loop and "Protect: All" both run passes, and two at once could each set the same stop.
+    private readonly SemaphoreSlim _passGate = new(1, 1);
+
+    /// <summary>What one pass did: the symbols newly alerted, and what auto-protect set or resized (one line each).</summary>
+    public sealed record PassResult(IReadOnlyList<string> Alerted, IReadOnlyList<string> AutoProtected);
+
     /// <summary>One pass. Internal for tests: returns the symbols newly alerted.</summary>
-    internal async Task<IReadOnlyList<string>> RunOnceAsync(CancellationToken ct)
+    internal async Task<IReadOnlyList<string>> RunOnceAsync(CancellationToken ct) => (await RunPassAsync(ct)).Alerted;
+
+    /// <summary>One pass, now: auto-protect first (when on), then the alerts for whatever still needs a stop.</summary>
+    public async Task<PassResult> RunPassAsync(CancellationToken ct)
+    {
+        await _passGate.WaitAsync(ct);
+        try { return await RunPassCoreAsync(ct); }
+        finally { _passGate.Release(); }
+    }
+
+    private async Task<PassResult> RunPassCoreAsync(CancellationToken ct)
     {
         // The alerts and proposed stops are part of the protection features (off by default); the report itself
         // still answers GET /api/trading/protection/coverage.
-        if (!ProtectionFeatures.IsOn(services.GetService<ProtectionFeatures>())) return [];
+        if (!ProtectionFeatures.IsOn(services.GetService<ProtectionFeatures>())) return new([], []);
         var report = await ReadAsync(services, ct);
-        if (!report.Supported || !report.Healthy) return [];
+        if (!report.Supported || !report.Healthy) return new([], []);
         var options = services.GetRequiredService<IOptions<TradingAgentOptions>>().Value;
         var today = DateOnly.FromDateTime(services.GetRequiredService<IMarketCalendar>().GetStatus().PktNow);
 
@@ -259,10 +301,19 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         using var scope = services.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<ITradingRepository>();
         await RestoreAlertedAsync(repository, today, ct);
+        var plans = repository is IPositionPlanStore planStore
+            ? (await planStore.GetPositionPlansAsync(ct)).ToDictionary(p => p.Symbol, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, PositionPlan>(StringComparer.OrdinalIgnoreCase);
+        PositionPlan PlanOf(string symbol) => plans.GetValueOrDefault(symbol) ?? new PositionPlan { Symbol = symbol };
+
+        var (handled, autoLines) = StopAutoProtect.IsOn(services)
+            ? await AutoProtectAsync(scope.ServiceProvider, repository, report, PlanOf, options, today, ct)
+            : (new HashSet<string>(StringComparer.OrdinalIgnoreCase), new List<string>());
+
         var alerted = new List<string>();
-        IReadOnlyDictionary<string, decimal>? buyRates = null;   // read once, and only when a proposal is needed
         foreach (var h in report.Holdings.Where(ProtectionCoverage.NeedsStop))
         {
+            if (handled.Contains(h.Symbol)) continue;
             var key = $"{today:yyyyMMdd}:{h.Symbol}:{h.Status}:{h.Held}:{h.CoveredQuantity}";
             // Reported once a day per state; the proposal is worked out whenever it is missing, so a holding whose stop
             // was removed again the same day gets its proposal back without a second alert (owner, 2026-11-29).
@@ -270,22 +321,7 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             if (!alertDue && _proposals.ContainsKey(h.Symbol)) continue;
             if (DeclinedToday(h.Symbol, today)) continue;
 
-            var plan = repository is IPositionPlanStore store ? await store.GetPositionPlanAsync(h.Symbol, ct) : null;
-            plan ??= new PositionPlan { Symbol = h.Symbol };
-            var reading = await PositionModeWorker.ReadSettledAsync(services, h.Symbol, logger, ct);
-            ProposedStop? proposal = null;
-            if (reading.Closes.Count > 0)
-            {
-                var last = reading.Closes[^1].Close;
-                var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
-                buyRates ??= await CachedBuyRatesAsync(ct);
-                decimal? buy = buyRates.TryGetValue(h.Symbol, out var rate) ? rate : null;
-                var level = PositionModes.InvestmentCatastrophicLevel(weekly, plan.OpenedOn,
-                    options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, PositionModes.PeakCap(buy, last));
-                if (PositionModes.AdviseStop(plan, currentTrigger: null, last, reading.Atr, null, level, options, buy) is { } a)
-                    proposal = new ProposedStop(h.Symbol, PositionModes.Effective(plan), a.Level,
-                        PositionPlans.LimitFor(a.Level, plan, options.StopLimitOffsetPct), h.Held - h.CoveredQuantity, a.Reason, DateTime.UtcNow);
-            }
+            var proposal = await ProposeAsync(h, PlanOf(h.Symbol), options, today, ct);
             if (proposal is not null) _proposals[h.Symbol] = proposal;
             if (!alertDue) continue;
             _alerted.Add(key);
@@ -320,6 +356,102 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
                 catch (Exception ex) { logger.LogWarning(ex, "[Coverage] Could not deliver the alert."); }
             }
         }
-        return alerted;
+        return new(alerted, autoLines);
+    }
+
+    /// <summary>
+    /// Auto-protect (owner, 2026-12-02): a holding with no stop gets the one this watch suggests, and a stop a person set is
+    /// kept sized to the holding (<see cref="StopAutoProtect"/>). Returns the symbols it acted on or is waiting on, which get
+    /// no "unprotected" alert this pass, and one line per stop set or resized, told together in one message. A holding whose
+    /// level cannot be worked out (no settled prices) or whose stop is refused falls through to the ordinary alert.
+    /// </summary>
+    private async Task<(HashSet<string> Handled, List<string> Lines)> AutoProtectAsync(IServiceProvider scoped,
+        ITradingRepository repository, CoverageReport report, Func<string, PositionPlan> planOf, TradingAgentOptions options,
+        DateOnly today, CancellationToken ct)
+    {
+        var handled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lines = new List<string>();
+        _autoRefused.RemoveWhere(k => !k.StartsWith($"{today:yyyyMMdd}:", StringComparison.Ordinal));
+        var open = await repository.GetProtectiveStopsAsync(openOnly: true, ct);
+        foreach (var h in report.Holdings)
+        {
+            if (DeclinedToday(h.Symbol, today)) continue;
+            var plan = planOf(h.Symbol);
+            if (StopAutoProtect.Decide(h, open, plan) is not { } step) continue;
+
+            if (step.Kind == StopAutoProtect.Wait)
+            {
+                handled.Add(h.Symbol);
+                continue;
+            }
+
+            if (step is { Kind: StopAutoProtect.Resize, Head: { } head })
+            {
+                handled.Add(h.Symbol);
+                try
+                {
+                    await repository.SaveProtectiveStopAsync(StopAutoProtect.Resized(head, step.Quantity, h.Held), ct);
+                }
+                catch (Exception ex) when (ex is ProtectiveStopSupersedeConflictException or ProtectiveStopLoweringRefusedException)
+                {
+                    // Another replacement got there first (a raise, a shrink, a person); this one is tried on the next pass.
+                    logger.LogWarning("[Coverage] {Symbol}: stop {StopId} not resized to {Quantity}: {Why}", h.Symbol, head.StopId, step.Quantity, ex.Message);
+                    continue;
+                }
+                var line = $"{h.Symbol}: the stop at {head.StopTrigger:0.##} now covers {step.Quantity:N0} shares (was {head.DesiredQuantity:N0}; {h.Held:N0} held)";
+                lines.Add(line);
+                await RecordAutoAsync(repository, h.Symbol, $"Stop on {head.DesiredQuantity:N0}", $"Resized to {step.Quantity:N0}", line, ct);
+                logger.LogWarning("[Coverage] Auto-protect: {Line}.", line);
+                continue;
+            }
+
+            var proposal = await ProposeAsync(h, plan, options, today, ct);
+            if (proposal is null) continue;
+            var outcome = await TradingCoreEndpoints.ProtectHoldingAsync(scoped, new ProtectHoldingRequest(h.Symbol, proposal.Trigger,
+                proposal.Limit, step.Quantity, $"Auto-protect: {proposal.Reason}."), "Stockji", "auto-protect", ct);
+            if (!outcome.Accepted)
+            {
+                // Tried again every pass (the price or the account read may change), told once a day per reason.
+                if (_autoRefused.Add($"{today:yyyyMMdd}:{h.Symbol}:{outcome.Message}"))
+                    logger.LogWarning("[Coverage] Auto-protect could not set a stop on {Symbol}: {Why}", h.Symbol, outcome.Message);
+                continue;
+            }
+            handled.Add(h.Symbol);
+            _proposals.TryRemove(h.Symbol, out _);
+            var set = $"{h.Symbol}: a stop at {proposal.Trigger:0.##} on {step.Quantity:N0} shares ({proposal.Mode}: {proposal.Reason})";
+            lines.Add(set);
+            await RecordAutoAsync(repository, h.Symbol, h.Status, $"Stop at {proposal.Trigger:0.##} on {step.Quantity:N0}", set, ct);
+            logger.LogWarning("[Coverage] Auto-protect: {Line}.", set);
+        }
+
+        if (lines.Count > 0 && services.GetService<IUserNotifier>() is { } notifier)
+        {
+            var action = ProtectiveStopActionSetting.Of(services.GetService<ProtectiveStopActionSetting>());
+            var atStop = action switch
+            {
+                ProtectiveStopAction.Ask => "At a stop you are asked before anything is sold.",
+                ProtectiveStopAction.Alert => "At a stop you are told; nothing is sold.",
+                _ => "At a stop the shares are sold at the broker."
+            };
+            try
+            {
+                await notifier.NotifyAsync("🛡️ **Protected automatically**\n" + string.Join("\n", lines.Select(l => $"• {l}."))
+                    + $"\n_{atStop} To stop this, choose Protect: None on the Protection page._", TradingTopics.ExitRule);
+            }
+            catch (Exception ex) { logger.LogWarning(ex, "[Coverage] Could not deliver the auto-protect message."); }
+        }
+        return (handled, lines);
+    }
+
+    private async Task RecordAutoAsync(ITradingRepository repository, string symbol, string before, string after, string why,
+        CancellationToken ct)
+    {
+        if (repository is not IRuleShadowLog log) return;
+        try
+        {
+            await log.RecordRuleShadowDecisionAsync(new RuleShadowDecision(DateTime.UtcNow, AutoRule, symbol,
+                $"{PsxTime.Today():yyyyMMdd}:{symbol}:{Guid.NewGuid():N}", before, after, why), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "[Coverage] Decision-log row not written."); }
     }
 }

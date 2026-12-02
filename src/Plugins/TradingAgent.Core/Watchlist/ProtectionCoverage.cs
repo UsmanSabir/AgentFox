@@ -83,9 +83,13 @@ public sealed record HoldingCoverage(
 /// </summary>
 public static class ProtectionCoverage
 {
+    // A falling trigger with a MINIMUM sell price (PriceBound) is a trailing take-profit, not protection: it never sells
+    // under that price, so on a fall past it nothing acts. Measured 2026-12-02, magma: a LUCK trailing sell with a 455 floor,
+    // armed while LUCK traded near 450, read "Backstop only" with LUCK at 418, and so no stop was ever suggested for it.
     public static string LabelFor(ArmedOrder o) =>
         o.ProtectiveStopId is not null ? "backstop"
-        : o.TriggerKind is ArmedTriggerKind.PriceBelow or ArmedTriggerKind.PercentDrop ? "protective"
+        : o.TriggerKind is ArmedTriggerKind.PriceBelow or ArmedTriggerKind.PercentDrop
+            ? o.PriceBound is > 0m ? "take-profit" : "protective"
         : o.TriggerKind is ArmedTriggerKind.PriceAbove or ArmedTriggerKind.PercentRise ? "take-profit"
         : "exit";
 
