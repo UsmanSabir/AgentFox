@@ -44,6 +44,13 @@ public sealed record PositionPlan
     public bool? SellAtMarketIfMissed { get; init; }
 
     /// <summary>
+    /// Whether auto-protect (<c>AutoProtect</c>, owner 2026-12-02) may set and resize this stock's stop. Null follows the
+    /// account; false leaves the stock alone. Written false when the owner removes the stock's last stop while auto-protect
+    /// is on (it would otherwise put it straight back), and cleared again by "Protect: All".
+    /// </summary>
+    public bool? AutoProtect { get; init; }
+
+    /// <summary>
     /// The price below which the reopen hold no longer applies and a breached stop or backstop acts at once. Null = the
     /// stop's trigger × (1 − <c>ProtectiveStopCatastrophicPercent</c>), the owner's "trigger × 0.95".
     /// </summary>

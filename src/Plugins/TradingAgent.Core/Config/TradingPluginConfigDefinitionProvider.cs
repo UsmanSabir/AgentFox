@@ -134,6 +134,18 @@ public sealed class TradingPluginConfigDefinitionProvider : IPluginConfigDefinit
                 },
                 new PluginConfigFieldDefinition
                 {
+                    Key = "autoProtect",
+                    Label = "Protect every holding automatically",
+                    Description = "Give every holding a stop by itself, at the level that would be suggested, and keep it " +
+                                  "sized to the holding: a buy grows the stop, a sale shrinks it, at the same level. A stock " +
+                                  "whose plan turns it off, or whose last stop you remove, is left alone. What happens AT the " +
+                                  "stop still follows Protective stops. Off: stops are only suggested and share changes leave " +
+                                  "them alone. Needs the protection features on.",
+                    Type = "boolean",
+                    DefaultValue = options.AutoProtect
+                },
+                new PluginConfigFieldDefinition
+                {
                     Key = "dailyLossLimitPct",
                     Label = "Daily loss limit (%)",
                     Description = "When the day's loss reaches this percent of the start-of-day value, new buys switch off " +

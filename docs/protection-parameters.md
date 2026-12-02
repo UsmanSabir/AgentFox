@@ -42,6 +42,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 |---|---|---|---|---|
 | `ExitRulesAction` | `Propose` | Off / Propose / Act | `exitRulesAction` | What a position plan's exit rules do when they fire: propose a sale you approve, or arm it. |
 | `AutoRaiseStops` | `true` | true / false | `autoRaiseStops` | Raise the stops you set after each close to the level the position's mode gives, never lower. Off: the level is only suggested. The sale at the stop still follows ProtectiveStopAction. |
+| `AutoProtect` | `true` | true / false | `autoProtect` | Give every holding a stop by itself and keep it sized to the holding as shares are bought and sold. Off: stops are only suggested and share changes leave them alone. |
 | `CorporateActionStops` | `Propose` | Off / Propose / Act | — | On an ex-date, propose (or make) the stop adjustment for a dividend or bonus; rights are only flagged. |
 | `LowerLockQueueEnabled` | `false` | true / false | — | Re-queue a stranded stop at the lower circuit when the stock locks there. Off until the broker confirms. |
 
