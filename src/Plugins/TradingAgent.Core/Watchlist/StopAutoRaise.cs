@@ -43,6 +43,15 @@ public static class StopAutoRaise
     }
 
     /// <summary>
+    /// Whether <paramref name="level"/> is at or above the stock's newest price, so a stop there would sell at once. The
+    /// level is worked out from SETTLED closes, and the newest one is archived only the next morning, so a pass after the
+    /// close checks it against yesterday's. Measured 2026-12-02, magma: LUCK's trail (418.81) passed against the Dec 1
+    /// close 421.05 and was raised, with LUCK at 417. Owner, the same day: such a stock keeps its stop and is reported as
+    /// below its trailing level instead. An unknown price is not a reason to hold back (the settled check still applies).
+    /// </summary>
+    public static bool AtOrAbovePrice(decimal level, decimal? price) => price is > 0m && level >= price.Value;
+
+    /// <summary>
     /// The row that replaces <paramref name="head"/> at <paramref name="trigger"/>: only the level moves, everything else
     /// is carried. "Sell at market if missed" is turned ON unless the stock's plan says off (owner, 2026-12-01: a moved stop
     /// is a trailing stop, and a trailing stop that strands on a gap protects nothing); a stop already on keeps it.

@@ -110,6 +110,16 @@ public sealed class OrphanedBackstopTests
     }
 
     [TestMethod]
+    public void A_raise_at_or_above_the_newest_price_is_held_back()
+    {
+        // Measured 2026-12-02, magma: LUCK's trail 418.81 passed against the archived Dec 1 close 421.05, with LUCK at 417.
+        Assert.IsTrue(StopAutoRaise.AtOrAbovePrice(418.81m, 417m));
+        Assert.IsTrue(StopAutoRaise.AtOrAbovePrice(417m, 417m), "at the price would sell at once too");
+        Assert.IsFalse(StopAutoRaise.AtOrAbovePrice(67.21m, 79.04m));
+        Assert.IsFalse(StopAutoRaise.AtOrAbovePrice(418.81m, null), "an unknown price leaves the settled check alone");
+    }
+
+    [TestMethod]
     public async Task A_supersede_close_that_lost_the_race_leaves_the_backstop_alone()
     {
         // Another path already moved the row on. That path owns what happens to the backstop, so this

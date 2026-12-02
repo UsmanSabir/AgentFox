@@ -100,6 +100,7 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
         }
 
         var advice = new List<StopAdvice>();
+        IReadOnlyDictionary<string, decimal>? prices = null;   // the newest prices, read once and only when advice is due
         var settledDay = today;
         // Every holding once per settled day; after that only the stocks whose raise waited on an earlier one.
         var symbols = _advisedFor != settledDay ? held.Keys.ToList() : _waiting.Where(held.ContainsKey).ToList();
@@ -128,6 +129,25 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                     weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, PositionModes.PeakCap(null, last));
 
                 if (PositionModes.AdviseStop(plan, trigger, last, reading.Atr, highest, investmentLevel, options) is not { } a) continue;
+
+                // Already through its trail: the stop is not moved to a level that would sell at once; the owner is told
+                // instead (owner, 2026-12-02), once per level.
+                prices ??= await ProtectionCoverageWatch.PricesAsync(services, held.Keys, ct);
+                if (StopAutoRaise.AtOrAbovePrice(a.Level, prices.TryGetValue(symbol, out var now) ? now : null))
+                {
+                    if (_lastAdvised.TryGetValue(symbol, out var told) && told == a.Level) continue;
+                    _lastAdvised[symbol] = a.Level;
+                    logger.LogWarning("[PositionModes] {Symbol}: at {Price}, under its trailing level {Level}; the stop stays at {Stop}.",
+                        symbol, now, a.Level, trigger);
+                    await RecordAsync(repository, StopRule, symbol, $"Stop at {trigger:0.##}", $"Below its trailing level {a.Level:0.##}",
+                        $"{PositionModes.Effective(plan)}: {a.Reason}; the price {now:0.##} is already under it, so the stop was not moved.",
+                        ct, AdviceSubject(symbol, a.Level));
+                    await NotifyAsync($"🛡️ **Below its trailing level — {symbol}** ({PositionModes.Effective(plan)})\n"
+                        + $"• {symbol} is at {now:0.##}, under its trailing level {a.Level:0.##} ({a.Reason}).\n"
+                        + $"• The stop stays at {trigger:0.##}: a stop at or above the price would sell at once.\n"
+                        + "_Nothing was changed. Sell it yourself if you want out, or leave the stop where it is._");
+                    continue;
+                }
 
                 // Applied by itself (owner, 2026-12-01) to the stops a person set; a strategy's stop is left to its plan
                 // and still only advised below.
