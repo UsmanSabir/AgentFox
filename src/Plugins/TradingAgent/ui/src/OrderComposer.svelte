@@ -99,21 +99,30 @@
    * one set of controls. The composer's own fields keep their values underneath for Back.
    */
   let activeExtension: OrderTypeExtension | null = $state<OrderTypeExtension | null>(null);
+  /**
+   * What the extension's editor asked the header badge to say instead of "BUY ORDER" (its `badge` event), e.g. "RULE ALERT"
+   * for an editor that can set something that is not an order. Null shows the side, as before; it resets whenever the
+   * editor changes, so one editor's word never outlives it.
+   */
+  let extensionBadge: string | null = $state<string | null>(null);
   /** What a prefill handed the extension's editor (its condition document); pressing the tile yourself starts blank. */
   let extensionPrefill: ExtensionPrefill | null = $state<ExtensionPrefill | null>(null);
   function openExtension(extension: OrderTypeExtension) {
     if (busy || releasing || reviewing) return;
     error = null; blockedSell = null; duplicateEntry = null;
     extensionPrefill = null;
+    extensionBadge = null;
     activeExtension = extension;
   }
   function leaveExtension() {
     if (editArmedOrder) { dispatch('close'); return; }
+    extensionBadge = null;
     activeExtension = null;
     void tick().then(() => { if (mounted) focusComposer(); });
   }
   function extensionDone(event: CustomEvent<{ title?: string; detail?: string }>) {
     result = { ok: true, title: event.detail?.title ?? 'Saved', detail: event.detail?.detail ?? '' };
+    extensionBadge = null;
     activeExtension = null;
     dispatch('changed');
   }
@@ -272,6 +281,7 @@
   onMount(async () => {
     dialogElement.focus();
     if (editArmedOrder) {
+      extensionBadge = null;
       activeExtension = extensionForTriggerKind($orderTypeExtensions, editArmedOrder.triggerKind);
       symbol = editArmedOrder.symbol;
       if (editArmedOrder.action === 'BUY' || editArmedOrder.action === 'SELL') side = editArmedOrder.action;
@@ -334,6 +344,7 @@
         expiresInDays: request.expiresInDays ?? null,
         keepWorking: request.keepWorking === true
       };
+      extensionBadge = null;
       activeExtension = extension;
       return;
     }
@@ -1063,7 +1074,7 @@
     <header>
       <div class="title"><ShoppingCart size={17} /><div><b>{quick ? `Quick ${side === 'BUY' ? 'Buy' : 'Sell'}` : activeExtension && editArmedOrder ? `Edit ${activeExtension.label.toLowerCase()} order` : docked ? `Order ticket · ${symbol || 'new'}` : 'New Order'}</b>{#if !quick}<span>{activeExtension ? `${activeExtension.label} · checked by the server when saved` : docked ? 'Ctrl Enter reviews · never submits directly' : 'Choose what you want to happen'}</span>{/if}</div></div>
       <div class="header-actions">
-        {#if !quick}<span class="side-badge">{side} ORDER</span>{/if}
+        {#if !quick}<span class="side-badge">{activeExtension && extensionBadge ? extensionBadge : `${side} ORDER`}</span>{/if}
         <button class="icon" onclick={closeComposer} aria-label={docked ? 'Close order draft' : 'Close'} disabled={busy || releasing || reviewing}><X size={15} /></button>
       </div>
     </header>
@@ -1082,7 +1093,8 @@
         symbol={(symbol ?? '').trim().toUpperCase()} action={side} {quantity} {price} {docked}
         armedOrder={editArmedOrder} prefill={extensionPrefill}
         on:back={leaveExtension} on:done={extensionDone} on:changed={() => dispatch('changed')}
-        on:side={(event: CustomEvent<'BUY' | 'SELL'>) => chooseSide(event.detail)} />
+        on:side={(event: CustomEvent<'BUY' | 'SELL'>) => chooseSide(event.detail)}
+        on:badge={(event: CustomEvent<string | null>) => { extensionBadge = typeof event.detail === 'string' && event.detail.trim() ? event.detail.trim().slice(0, 24).toUpperCase() : null; }} />
     {:else if editArmedOrder}
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       <div class="footer"><button class="btn btn-primary" onclick={() => dispatch('close')}>Close</button></div>

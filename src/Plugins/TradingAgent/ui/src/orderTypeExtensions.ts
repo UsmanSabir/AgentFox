@@ -16,7 +16,9 @@
  *  - dispatches `back` to return to the composer with those values intact (or, when editing, to close),
  *    `done` with `{ title, detail }` once it has armed something, `changed` when lists should re-read, and
  *    `side` ('BUY' | 'SELL') when the person changes side in the editor, so the dialog's header and colours follow
- *    it (the composer's own side choice resets, exactly as switching side there does).
+ *    it (the composer's own side choice resets, exactly as switching side there does), and optionally `badge`
+ *    (a short string, or null) to replace the header's "BUY ORDER" badge while it is open — for an editor that can
+ *    set something other than an order, such as an alert. A host that predates it shows the side, which is harmless.
  * It submits through the ordinary `/trading/armed-orders` route, so every server check still applies.
  *
  * `triggerKind` names the armed-order kind this extension owns. The armed-orders panel renders
