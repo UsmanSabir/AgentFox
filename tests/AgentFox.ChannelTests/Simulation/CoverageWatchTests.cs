@@ -25,7 +25,8 @@ internal sealed class WatchRig : IDisposable
     /// <summary>The options the services read; changes after construction are seen (the same instance).</summary>
     public TradingAgentOptions Values { get; }
 
-    public WatchRig(Action<TradingAgentOptions>? configure = null)
+    /// <param name="prices">The newest price per stock, served as the merged quote snapshot; none by default.</param>
+    public WatchRig(Action<TradingAgentOptions>? configure = null, IReadOnlyDictionary<string, decimal>? prices = null)
     {
         Directory.CreateDirectory(_root);
         var values = new TradingAgentOptions { DatabasePath = Path.Combine(_root, "trading.db"), ProtectionFeaturesEnabled = true };
@@ -40,6 +41,8 @@ internal sealed class WatchRig : IDisposable
             .AddSingleton<ITradingRepository>(Repository)
             .AddSingleton(new ProtectionFeatures(options))
             .AddSingleton<AgentFox.Plugins.Interfaces.IUserNotifier>(Notifier)
+            .AddSingleton(new TradingAgent.Research.CompositeLiveQuoteSource([new FixedQuotes(prices ?? new Dictionary<string, decimal>())],
+                NullLogger<TradingAgent.Research.CompositeLiveQuoteSource>.Instance))
             .BuildServiceProvider();
     }
 
@@ -50,6 +53,20 @@ internal sealed class WatchRig : IDisposable
         (await Repository.GetRuleShadowDecisionsAsync(DateTime.UtcNow.AddDays(-1), rule)).Count;
 
     public void Dispose() { try { Directory.Delete(_root, true); } catch { /* temp */ } }
+}
+
+/// <summary>Fixed prices, as the merged quote snapshot would serve them.</summary>
+internal sealed class FixedQuotes(IReadOnlyDictionary<string, decimal> prices) : TradingAgent.Research.ILiveQuoteSource
+{
+    public string Name => "fixed";
+    public bool IsEnabled => true;
+    public Task<TradingAgent.Research.LiveQuoteSnapshot> GetQuotesAsync(CancellationToken ct = default) =>
+        Task.FromResult(new TradingAgent.Research.LiveQuoteSnapshot
+        {
+            Source = Name,
+            Quotes = prices.ToDictionary(p => p.Key, p => new TradingAgent.Research.PsxLiveQuote { Symbol = p.Key, Current = p.Value },
+                StringComparer.OrdinalIgnoreCase)
+        });
 }
 
 /// <summary>

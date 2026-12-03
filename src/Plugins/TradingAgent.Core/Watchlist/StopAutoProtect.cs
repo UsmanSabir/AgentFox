@@ -81,6 +81,50 @@ public static class StopAutoProtect
         return shortfall > 0 && mine.Count == active.Count ? new AutoProtectStep(Create, shortfall) : null;
     }
 
+    /// <summary>
+    /// Shares were bought below the stop: a resize that GROWS the stop while the newest price is at or under its trigger
+    /// (averaging down past it). Growing it as it is would put the new shares under a stop that is already reached, so the
+    /// whole holding would be asked to sell at once (owner, 2026-12-03: redo the first stop from the lowest buy instead).
+    /// </summary>
+    public static bool BoughtBelowStop(ProtectiveStop head, int target, decimal? price) =>
+        target > head.DesiredQuantity && price is > 0m && price.Value <= head.StopTrigger;
+
+    /// <summary>
+    /// The first-stop rule, worked from the lowest buy (owner, 2026-12-03): the lower of the average buy rate and the newest
+    /// price, since shares bought below the stop were bought at about the price. INVESTMENT: the catastrophic percent below
+    /// it; TRADE: <c>InitialStopAtrMultiple</c> × ATR below it (the fallback percent without an ATR). Never within
+    /// <c>StopFallback.MinAtrBelowPrice</c> × ATR of the price. Null when no level above zero results.
+    /// </summary>
+    public static (decimal Level, string Reason)? FromLowestBuy(string mode, decimal? buyRate, decimal price, decimal? atr,
+        TradingAgentOptions options)
+    {
+        if (price <= 0m) return null;
+        var lowest = buyRate is > 0m && buyRate.Value < price ? buyRate.Value : price;
+        decimal level;
+        string reason;
+        if (mode == PositionModes.Trade && atr is > 0m)
+        {
+            var k = options.TradeMode.InitialStopAtrMultiple;
+            level = lowest - k * atr.Value;
+            reason = $"{k:0.#} × ATR ({atr:0.##}) below the lowest buy {lowest:0.##}";
+        }
+        else
+        {
+            var pct = mode == PositionModes.Trade ? options.StopFallback.BelowClosePct : options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct;
+            if (pct is <= 0m or >= 100m) return null;
+            level = lowest * (1m - pct / 100m);
+            reason = $"{pct:0.#}% below the lowest buy {lowest:0.##}";
+        }
+        if (atr is > 0m && options.StopFallback.MinAtrBelowPrice > 0m && price - options.StopFallback.MinAtrBelowPrice * atr.Value is var room
+            && level > room)
+        {
+            level = room;
+            reason += $", held {options.StopFallback.MinAtrBelowPrice:0.#} × ATR under the price";
+        }
+        level = Math.Round(level, 2, MidpointRounding.AwayFromZero);
+        return level > 0m ? (level, reason) : null;
+    }
+
     /// <summary>The row that replaces <paramref name="head"/> sized to <paramref name="quantity"/>: only the size moves.</summary>
     public static ProtectiveStop Resized(ProtectiveStop head, int quantity, int held) => head with
     {

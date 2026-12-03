@@ -388,9 +388,38 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             if (step is { Kind: StopAutoProtect.Resize, Head: { } head })
             {
                 handled.Add(h.Symbol);
+                var resized = StopAutoProtect.Resized(head, step.Quantity, h.Held);
+                var line = $"{h.Symbol}: the stop at {head.StopTrigger:0.##} now covers {step.Quantity:N0} shares (was {head.DesiredQuantity:N0}; {h.Held:N0} held)";
+
+                // Bought below the stop (owner, 2026-12-03): growing it as it is would ask to sell the whole holding at once,
+                // so the first stop is worked again from the lowest buy, over every share. The one automatic LOWER there is.
+                decimal? price = report.Prices?.TryGetValue(h.Symbol, out var p) == true ? p : null;
+                if (StopAutoProtect.BoughtBelowStop(head, step.Quantity, price))
+                {
+                    var reading = await PositionModeWorker.ReadSettledAsync(services, h.Symbol, logger, ct);
+                    var rates = await CachedBuyRatesAsync(ct);
+                    if (StopAutoProtect.FromLowestBuy(PositionModes.Effective(plan), rates.TryGetValue(h.Symbol, out var r) ? r : null,
+                            price!.Value, reading.Atr, options) is not { } redo)
+                    {
+                        if (_autoRefused.Add($"{today:yyyyMMdd}:{h.Symbol}:below-stop"))
+                            logger.LogWarning("[Coverage] {Symbol}: bought below the stop at {Stop}, and no lower level could be worked out; the stop was not grown.",
+                                h.Symbol, head.StopTrigger);
+                        continue;
+                    }
+                    resized = resized with
+                    {
+                        StopTrigger = redo.Level,
+                        StopLimit = PositionPlans.LimitFor(redo.Level, plan, options.StopLimitOffsetPct),
+                        LoweringAuthorizedBy = "auto-protect: shares bought below the stop (owner rule, 2026-12-03)",
+                        StateReason = $"Shares bought below the stop at {head.StopTrigger:0.##}: worked again at {redo.Level:0.##} ({redo.Reason}) "
+                                      + $"on {step.Quantity:N0} share(s)."
+                    };
+                    line = $"{h.Symbol}: bought below the stop at {head.StopTrigger:0.##}, so it is now {redo.Level:0.##} on {step.Quantity:N0} shares ({redo.Reason})";
+                }
+
                 try
                 {
-                    await repository.SaveProtectiveStopAsync(StopAutoProtect.Resized(head, step.Quantity, h.Held), ct);
+                    await repository.SaveProtectiveStopAsync(resized, ct);
                 }
                 catch (Exception ex) when (ex is ProtectiveStopSupersedeConflictException or ProtectiveStopLoweringRefusedException)
                 {
@@ -398,7 +427,6 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
                     logger.LogWarning("[Coverage] {Symbol}: stop {StopId} not resized to {Quantity}: {Why}", h.Symbol, head.StopId, step.Quantity, ex.Message);
                     continue;
                 }
-                var line = $"{h.Symbol}: the stop at {head.StopTrigger:0.##} now covers {step.Quantity:N0} shares (was {head.DesiredQuantity:N0}; {h.Held:N0} held)";
                 lines.Add(line);
                 await RecordAutoAsync(repository, h.Symbol, $"Stop on {head.DesiredQuantity:N0}", $"Resized to {step.Quantity:N0}", line, ct);
                 logger.LogWarning("[Coverage] Auto-protect: {Line}.", line);
