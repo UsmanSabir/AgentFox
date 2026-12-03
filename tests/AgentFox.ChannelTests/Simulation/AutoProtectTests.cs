@@ -117,6 +117,38 @@ public class AutoProtectTests
     }
 
     [TestMethod]
+    public async Task Buying_below_the_stop_lowers_it_from_the_lowest_buy_over_every_share()
+    {
+        // Owner, 2026-12-03: stop 417 on 66 LUCK, 30 more bought at 405. Growing it as it is would ask to sell all 96 at once.
+        using var rig = new WatchRig(o => o.AutoProtect = true, new Dictionary<string, decimal> { ["LUCK"] = 405m });
+        await rig.Repository.SaveProtectiveStopAsync(Stop("s1", 66) with { StopTrigger = 417m, StopLimit = 413m });
+        rig.Hold("LUCK", 96);
+
+        var pass = await new ProtectionCoverageWatch(rig.Services, NullLogger<ProtectionCoverageWatch>.Instance).RunPassAsync(default);
+
+        var successor = (await rig.Repository.GetProtectiveStopsAsync(openOnly: true)).Single(s => s.SupersedesStopId == "s1");
+        Assert.AreEqual(344.25m, successor.StopTrigger, "INVESTMENT: 15% below the lowest buy, 405");
+        Assert.AreEqual(96, successor.DesiredQuantity, "over every share");
+        StringAssert.Contains(successor.LoweringAuthorizedBy, "auto-protect");
+        StringAssert.Contains(pass.AutoProtected.Single(), "bought below the stop at 417");
+    }
+
+    [TestMethod]
+    public async Task Buying_above_the_stop_only_grows_it()
+    {
+        using var rig = new WatchRig(o => o.AutoProtect = true, new Dictionary<string, decimal> { ["LUCK"] = 430m });
+        await rig.Repository.SaveProtectiveStopAsync(Stop("s1", 66) with { StopTrigger = 417m, StopLimit = 413m });
+        rig.Hold("LUCK", 96);
+
+        await new ProtectionCoverageWatch(rig.Services, NullLogger<ProtectionCoverageWatch>.Instance).RunPassAsync(default);
+
+        var successor = (await rig.Repository.GetProtectiveStopsAsync(openOnly: true)).Single(s => s.SupersedesStopId == "s1");
+        Assert.AreEqual(417m, successor.StopTrigger);
+        Assert.AreEqual(96, successor.DesiredQuantity);
+        Assert.IsNull(successor.LoweringAuthorizedBy);
+    }
+
+    [TestMethod]
     public async Task Removing_a_stocks_last_stop_leaves_it_out_of_auto_protect()
     {
         using var rig = new WatchRig(o => o.AutoProtect = true);

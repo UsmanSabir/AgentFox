@@ -1038,6 +1038,8 @@ public sealed class StopFallbackOptions
     /// <summary>
     /// A first stop the mode proposes for a stopless holding must sit at least this many ATRs under the price (the lower
     /// of the last close and the buy rate); closer, the fallback is proposed instead (owner, 2026-11-30). Default 2. 0 = off.
+    /// The same room applies to a RAISE (owner, 2026-12-03): closer to the price than this, the stop is not moved and the
+    /// owner is told; and to a stop worked again after shares are bought below it.
     /// </summary>
     public decimal MinAtrBelowPrice { get; set; } = 2m;
 }

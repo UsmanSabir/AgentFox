@@ -43,13 +43,25 @@ public static class StopAutoRaise
     }
 
     /// <summary>
-    /// Whether <paramref name="level"/> is at or above the stock's newest price, so a stop there would sell at once. The
-    /// level is worked out from SETTLED closes, and the newest one is archived only the next morning, so a pass after the
-    /// close checks it against yesterday's. Measured 2026-12-02, magma: LUCK's trail (418.81) passed against the Dec 1
-    /// close 421.05 and was raised, with LUCK at 417. Owner, the same day: such a stock keeps its stop and is reported as
-    /// below its trailing level instead. An unknown price is not a reason to hold back (the settled check still applies).
+    /// Whether a raise to <paramref name="level"/> would leave less than <paramref name="minAtr"/> × ATR under the price
+    /// (the lower of the last settled close and the newest price; owner, 2026-12-03: the same room a first stop must leave,
+    /// <c>StopFallback.MinAtrBelowPrice</c>). Returns the room required when too close, else null. Without an ATR (or with
+    /// the setting at 0) only a level at or above the price is too close.
     /// </summary>
-    public static bool AtOrAbovePrice(decimal level, decimal? price) => price is > 0m && level >= price.Value;
+    public static decimal? TooCloseToRaise(decimal level, decimal lastClose, decimal? newest, decimal? atr, decimal minAtr)
+    {
+        var price = newest is > 0m && newest.Value < lastClose ? newest.Value : lastClose;
+        var room = atr is > 0m && minAtr > 0m ? Math.Round(minAtr * atr.Value, 2, MidpointRounding.AwayFromZero) : 0m;
+        return level >= price || price - level < room ? room : null;
+    }
+
+    /// <summary>
+    /// The high a trail measures from: the position's highest close, counted no higher than the higher of the buy rate and
+    /// the last close (owner, 2026-12-03), the cap the first stop already uses (<see cref="PositionModes.PeakCap"/>). Null
+    /// stays null (the trail then measures from the last close).
+    /// </summary>
+    public static decimal? TrailHigh(decimal? highest, decimal? buyRate, decimal lastClose) =>
+        highest is { } h && PositionModes.PeakCap(buyRate, lastClose) is { } cap ? Math.Min(h, cap) : highest;
 
     /// <summary>
     /// The row that replaces <paramref name="head"/> at <paramref name="trigger"/>: only the level moves, everything else

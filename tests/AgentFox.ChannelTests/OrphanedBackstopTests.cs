@@ -137,10 +137,49 @@ public sealed class OrphanedBackstopTests
     public void A_raise_at_or_above_the_newest_price_is_held_back()
     {
         // Measured 2026-12-02, magma: LUCK's trail 418.81 passed against the archived Dec 1 close 421.05, with LUCK at 417.
-        Assert.IsTrue(StopAutoRaise.AtOrAbovePrice(418.81m, 417m));
-        Assert.IsTrue(StopAutoRaise.AtOrAbovePrice(417m, 417m), "at the price would sell at once too");
-        Assert.IsFalse(StopAutoRaise.AtOrAbovePrice(67.21m, 79.04m));
-        Assert.IsFalse(StopAutoRaise.AtOrAbovePrice(418.81m, null), "an unknown price leaves the settled check alone");
+        Assert.IsNotNull(StopAutoRaise.TooCloseToRaise(418.81m, 421.05m, 417m, null, 2m), "the newer, lower price decides");
+        Assert.IsNotNull(StopAutoRaise.TooCloseToRaise(417m, 417m, null, null, 2m), "at the price would sell at once");
+        Assert.IsNull(StopAutoRaise.TooCloseToRaise(67.21m, 79.04m, 79m, 3.38m, 2m), "far under the price: raised");
+    }
+
+    [TestMethod]
+    public void A_raise_must_leave_two_ATR_under_the_price()
+    {
+        // Measured 2026-12-03, magma: LUCK's trail 417.44 sat 0.14 under 417.58 and the first dip asked to sell it.
+        Assert.AreEqual(19.24m, StopAutoRaise.TooCloseToRaise(417.44m, 417.58m, null, 9.62m, 2m));
+        Assert.IsNull(StopAutoRaise.TooCloseToRaise(385.41m, 417.58m, 417m, 9.62m, 2m), "31.6 of room is more than 2 × ATR");
+        Assert.IsNull(StopAutoRaise.TooCloseToRaise(410m, 417.58m, null, null, 2m), "no ATR: only at or above the price is too close");
+    }
+
+    [TestMethod]
+    public void The_trail_high_counts_no_higher_than_the_buy_rate_or_the_last_close()
+    {
+        Assert.AreEqual(419.08m, StopAutoRaise.TrailHigh(451.11m, 419.08m, 417m), "LUCK: the Sep peak predates the newer shares");
+        Assert.AreEqual(500m, StopAutoRaise.TrailHigh(550m, 400m, 500m), "a winner trails from the last close the stop already ratcheted past");
+        Assert.AreEqual(417m, StopAutoRaise.TrailHigh(451.11m, null, 417m), "no buy rate: the last close, the lower level");
+        Assert.AreEqual(410m, StopAutoRaise.TrailHigh(410m, 419.08m, 417m), "a lower high is kept as it is");
+        Assert.IsNull(StopAutoRaise.TrailHigh(null, 419.08m, 417m));
+    }
+
+    [TestMethod]
+    public void Buying_below_the_stop_works_the_first_stop_again_from_the_lowest_buy()
+    {
+        var options = new TradingAgentOptions();
+        var stop = Stop("s1", "active", null) with { StopTrigger = 417m, DesiredQuantity = 66 };
+        Assert.IsTrue(StopAutoProtect.BoughtBelowStop(stop, 96, 405m));
+        Assert.IsFalse(StopAutoProtect.BoughtBelowStop(stop, 96, 430m), "bought above the stop: it only grows");
+        Assert.IsFalse(StopAutoProtect.BoughtBelowStop(stop, 40, 405m), "a sale shrinks it; nothing is lowered");
+        Assert.IsFalse(StopAutoProtect.BoughtBelowStop(stop, 96, null), "no price: nothing is lowered");
+
+        Assert.AreEqual(344.25m, StopAutoProtect.FromLowestBuy(PositionModes.Investment, 419.08m, 405m, 9.62m, options)?.Level,
+            "INVESTMENT: 15% below the lowest buy (the price, under the average)");
+        Assert.AreEqual(385.76m, StopAutoProtect.FromLowestBuy(PositionModes.Trade, 419.08m, 405m, 9.62m, options)?.Level,
+            "TRADE: 2 × ATR below the lowest buy");
+        Assert.AreEqual(344.25m, StopAutoProtect.FromLowestBuy(PositionModes.Trade, 419.08m, 405m, null, options)?.Level,
+            "TRADE without an ATR: the fallback percent");
+        Assert.AreEqual(380m, StopAutoProtect.FromLowestBuy(PositionModes.Investment, null, 400m, 10m,
+            new TradingAgentOptions { InvestmentMode = { CatastrophicBelowHighestWeeklyClosePct = 2 } })?.Level,
+            "never within 2 × ATR of the price");
     }
 
     [TestMethod]
