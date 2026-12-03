@@ -101,6 +101,7 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
 
         var advice = new List<StopAdvice>();
         IReadOnlyDictionary<string, decimal>? prices = null;   // the newest prices, read once and only when advice is due
+        IReadOnlyDictionary<string, decimal>? buyRates = null; // the broker's average buy rates, read once per pass
         var settledDay = today;
         // Every holding once per settled day; after that only the stocks whose raise waited on an earlier one.
         var symbols = _advisedFor != settledDay ? held.Keys.ToList() : _waiting.Where(held.ContainsKey).ToList();
@@ -119,32 +120,44 @@ public sealed class PositionModeWorker(IServiceProvider services, ILogger<Positi
                 // in the session, the moment a fill leaves shares uncovered. Advising it here too would say it twice.
                 if (trigger is null) continue;
                 var last = reading.Closes[^1].Close;
-                var highest = plan.OpenedOn is { } opened
+                // The trail's high counts no higher than the buy rate or the last close, whichever is higher (owner,
+                // 2026-12-03): a peak from before the shares were bought is not one this position rode. Stops ratchet up
+                // every evening, so a peak reached while they were held was already trailed from on the day it closed.
+                // Measured 2026-12-02, magma: LUCK, opened Sep 8 and added to near 420, trailed from the Sep peak 451.11
+                // and was raised to 14 paisa under the price. An unread buy rate caps at the last close (the lower level).
+                buyRates ??= services.GetService<ProtectionCoverageWatch>() is { } watch
+                    ? await watch.CachedBuyRatesAsync(ct)
+                    : new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+                decimal? buy = buyRates.TryGetValue(symbol, out var rate) ? rate : null;
+                var highest = StopAutoRaise.TrailHigh(plan.OpenedOn is { } opened
                     ? reading.Closes.Where(c => c.Date >= opened).Select(c => (decimal?)c.Close).Max()
-                    : plan.HighestClose;
+                    : plan.HighestClose, buy, last);
                 var weekly = PositionModes.WeeklyCloses(reading.Closes, today);
-                // No buy rate is read here: with no opening date the cap is the last close, which only ever lowers the
-                // level (a high from before the purchase never raises a stop to just under the price).
                 var investmentLevel = PositionModes.InvestmentCatastrophicLevel(
-                    weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, PositionModes.PeakCap(null, last));
+                    weekly, plan.OpenedOn, options.InvestmentMode.CatastrophicBelowHighestWeeklyClosePct, PositionModes.PeakCap(buy, last));
 
                 if (PositionModes.AdviseStop(plan, trigger, last, reading.Atr, highest, investmentLevel, options) is not { } a) continue;
 
-                // Already through its trail: the stop is not moved to a level that would sell at once; the owner is told
-                // instead (owner, 2026-12-02), once per level.
+                // Too close to the price to raise (owner, 2026-12-03: the same 2 × ATR room a first stop must leave): the
+                // stop is not moved, and the owner is told instead, once per level. Measured 2026-12-03, magma: LUCK's
+                // trail 417.44 sat 0.14 under the price, was raised, and the first dip asked to sell it.
                 prices ??= await ProtectionCoverageWatch.PricesAsync(services, held.Keys, ct);
-                if (StopAutoRaise.AtOrAbovePrice(a.Level, prices.TryGetValue(symbol, out var now) ? now : null))
+                decimal? now = prices.TryGetValue(symbol, out var newest) ? newest : null;
+                if (StopAutoRaise.TooCloseToRaise(a.Level, last, now, reading.Atr, options.StopFallback.MinAtrBelowPrice) is { } room)
                 {
                     if (_lastAdvised.TryGetValue(symbol, out var told) && told == a.Level) continue;
                     _lastAdvised[symbol] = a.Level;
-                    logger.LogWarning("[PositionModes] {Symbol}: at {Price}, under its trailing level {Level}; the stop stays at {Stop}.",
-                        symbol, now, a.Level, trigger);
-                    await RecordAsync(repository, StopRule, symbol, $"Stop at {trigger:0.##}", $"Below its trailing level {a.Level:0.##}",
-                        $"{PositionModes.Effective(plan)}: {a.Reason}; the price {now:0.##} is already under it, so the stop was not moved.",
-                        ct, AdviceSubject(symbol, a.Level));
-                    await NotifyAsync($"🛡️ **Below its trailing level — {symbol}** ({PositionModes.Effective(plan)})\n"
-                        + $"• {symbol} is at {now:0.##}, under its trailing level {a.Level:0.##} ({a.Reason}).\n"
-                        + $"• The stop stays at {trigger:0.##}: a stop at or above the price would sell at once.\n"
+                    var price = now is { } n && n < last ? n : last;
+                    var why = a.Level >= price
+                        ? $"the price {price:0.##} is already under it"
+                        : $"it is within {options.StopFallback.MinAtrBelowPrice:0.#} × ATR ({room:0.##}) of the price {price:0.##}";
+                    logger.LogWarning("[PositionModes] {Symbol}: trailing level {Level} not applied ({Why}); the stop stays at {Stop}.",
+                        symbol, a.Level, why, trigger);
+                    await RecordAsync(repository, StopRule, symbol, $"Stop at {trigger:0.##}", $"Trailing level {a.Level:0.##} not applied",
+                        $"{PositionModes.Effective(plan)}: {a.Reason}; {why}, so the stop was not moved.", ct, AdviceSubject(symbol, a.Level));
+                    await NotifyAsync($"🛡️ **Close to its trailing level — {symbol}** ({PositionModes.Effective(plan)})\n"
+                        + $"• Its trailing level is {a.Level:0.##} ({a.Reason}), and {why}.\n"
+                        + $"• The stop stays at {trigger:0.##}: raised that close, an ordinary day's move would sell it.\n"
                         + "_Nothing was changed. Sell it yourself if you want out, or leave the stop where it is._");
                     continue;
                 }
