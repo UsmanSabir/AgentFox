@@ -214,6 +214,38 @@ public sealed class PsxCandleParsingTests
     }
 
     [TestMethod]
+    public void ParseIndexConstituentWeights_ReadsTheIdxWtgColumn_FromThePortalMarkup()
+    {
+        // Two rows exactly as dps.psx.com.pk/indices/KSE100 served them on 2026-12-04 (a page fragment).
+        const string html = """
+            <h2 style="margin-top:0;">KSE 100 INDEX Constituents</h2><div class="tbl__wrapper"><table class="tbl" data-page-length="25"><thead class="tbl__head"><tr><th>SYMBOL</th><th style="width:180px;">NAME</th><th class="right">LDCP</th><th class="right">CURRENT</th><th class="right">CHANGE</th><th class="right">CHANGE (%)</th><th class="right">IDX WTG (%)</th><th class="right">IDX POINT </th><th class="right">VOLUME</th><th class="right">FREEFLOAT (M)</th><th class="right">MARKET CAP (M)</th></tr></thead><tbody>
+            <tr><td data-order="MEBL"><a class="tbl__symbol" href="/company/MEBL" data-title="Meezan Bank Limited" target="_blank"><strong>MEBL</strong></a></td><td>Meezan Bank Limited</td><td class="right" data-order="530.19">530.19</td><td class="right" data-order="530.19">530.19</td><td class="right change__text--neg" data-order="-13.97"><i class="icon-down-dir"></i> -13.97</td><td class="right change__text--neg" data-order="-2.5669999999999997"><i class="icon-down-dir"></i> -2.57%</td><td class="right">4.95%</td><td class="right change__text--noc" data-order="null">0.00</td><td class="right" data-order="3164284">3,164,284</td><td class="right" data-order="451774112">452</td><td class="right" data-order="239526116441.28003">239,526</td></tr>
+            <tr><td data-order="FFC"><a class="tbl__symbol" href="/company/FFC" target="_blank"><strong>FFC</strong></a></td><td>Fauji Fertilizer</td><td class="right">1</td><td class="right">1</td><td class="right">0</td><td class="right">0%</td><td class="right">9.44%</td><td class="right">0.00</td><td class="right">1</td><td class="right">1</td><td class="right">1</td></tr>
+            <tr><td data-order="BAD"><a class="tbl__symbol" href="/company/BAD"><strong>BAD</strong></a></td><td>No weight</td><td></td><td></td><td></td><td></td><td class="right">—</td><td></td><td></td><td></td><td></td></tr>
+            </tbody></table></div>
+            """;
+
+        var weights = PsxDataClient.ParseIndexConstituentWeights(html);
+
+        Assert.AreEqual(2, weights.Count, "an unreadable weight is left out, never read as zero");
+        Assert.AreEqual(4.95m, weights["MEBL"]);
+        Assert.AreEqual(9.44m, weights["FFC"]);
+        CollectionAssert.AreEqual(new[] { "BAD", "FFC", "MEBL" }, PsxDataClient.ParseIndexConstituentTable(html).ToArray());
+    }
+
+    [TestMethod]
+    public void ParseIndexConstituentWeights_NoWeightColumn_IsEmpty()
+    {
+        const string html = """
+            <h2>KSE 100 INDEX Constituents</h2><div><table><thead><tr><th>SYMBOL</th><th>NAME</th></tr></thead><tbody>
+              <tr><td><a href="/company/OGDC">OGDC</a></td><td>4.09%</td></tr>
+            </tbody></table></div>
+            """;
+
+        Assert.AreEqual(0, PsxDataClient.ParseIndexConstituentWeights(html).Count);
+    }
+
+    [TestMethod]
     public void ParseIndexConstituentTable_CurrentPsxMarkup_StaysInsideConstituentTable()
     {
         const string html = """
