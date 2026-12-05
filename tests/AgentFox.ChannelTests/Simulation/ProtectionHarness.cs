@@ -239,11 +239,21 @@ internal sealed class SimCalendar : IMarketCalendar
 
     public IReadOnlyList<(TimeOnly Start, TimeOnly End)>? SessionsOn(DateOnly date) => Sittings;
 
-    /// <summary>One sitting that opened <paramref name="minutesAgo"/> minutes ago and runs another two hours.</summary>
-    public void SittingFrom(double minutesAgo)
+    /// <summary>
+    /// One sitting that opened <paramref name="minutesAgo"/> minutes ago and runs another two hours, kept inside the
+    /// PKT day. A real sitting never crosses midnight, and a window built on the real clock late in the evening
+    /// would (22:35 → 21:35–00:35): its end would fall before its start, no sitting would be in progress, and every
+    /// cancel would read as the venue's. So the window is cut at the day's edges instead of wrapping.
+    /// <paramref name="pktNow"/> is for checking the window itself; scenarios use the calendar's clock.
+    /// </summary>
+    public void SittingFrom(double minutesAgo, DateTime? pktNow = null)
     {
-        var now = TimeOnly.FromDateTime(GetStatus().PktNow);
-        Sittings = [(now.Add(TimeSpan.FromMinutes(-minutesAgo)), now.Add(TimeSpan.FromHours(2)))];
+        var now = pktNow ?? GetStatus().PktNow;
+        var dayStart = now.Date;
+        var dayEnd = dayStart.AddDays(1).AddTicks(-1);
+        var start = now.AddMinutes(-minutesAgo) < dayStart ? dayStart : now.AddMinutes(-minutesAgo);
+        var end = now.AddHours(2) > dayEnd ? dayEnd : now.AddHours(2);
+        Sittings = [(TimeOnly.FromDateTime(start), TimeOnly.FromDateTime(end))];
     }
 }
 
