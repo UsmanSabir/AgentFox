@@ -8,7 +8,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 
 | Parameter | Default | Unit | Settings key | Meaning |
 |---|---|---|---|---|
-| `ProtectionFeaturesEnabled` | `false` | true / false | `protectionFeatures` | The protection UI, alerts and proposals (coverage, exit rules, stop advice, pre-event, corporate actions, portfolio review, daily loss). Off by default, per account; the order safety fixes run either way. |
+| `ProtectionFeaturesEnabled` | `false` | true / false | `protectionFeatures` | The protection UI, alerts and proposals (coverage, exit rules, stop advice, pre-event, corporate actions, daily loss). Off by default, per account; the order safety fixes run either way. |
 
 ## Trading stop
 
