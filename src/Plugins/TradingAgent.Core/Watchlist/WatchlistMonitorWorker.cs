@@ -412,6 +412,13 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
         var analyzed = 0;
         var today = PsxTime.Today();
 
+        // How far through today's trading the pass runs, read once: a break's volume is judged on the
+        // day so far paced to a whole day, never a part day against whole ones (AlertDetector.VolumeConfirmed).
+        var market = _calendar.GetStatus();
+        var pktToday = DateOnly.FromDateTime(market.PktNow);
+        var sessionProgress = LiveVolume.SessionProgress(
+            _calendar.SessionsOn(pktToday), TimeOnly.FromDateTime(market.PktNow));
+
         foreach (var symbol in symbols)
         {
             ct.ThrowIfCancellationRequested();
@@ -430,8 +437,10 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
                 symbol, candles, technicalOptions, _options.Value.Scan.ConfluenceTolerancePercent);
 
             var previous = states.GetValueOrDefault(symbol) ?? AlertDetector.Seed(symbol);
+            // A forming bar dated other than today cannot be paced against today's sessions.
+            var liveVolume = LiveVolume.Read(candles, candles[^1].Date == pktToday ? sessionProgress : null);
             var detection = AlertDetector.Detect(
-                previous, snapshot, multi, thresholds, DateTime.UtcNow);
+                previous, snapshot, multi, thresholds, DateTime.UtcNow, liveVolume);
             await _repository.SaveMonitorStateAsync(detection.NextState, ct);
 
             if (muted.Contains(symbol) || !WatchlistScope.MayAlert(symbol, watched)) continue;
