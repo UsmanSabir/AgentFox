@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TradingAgent.Analysis;
 using TradingAgent.Config;
+using TradingAgent.Market;
 using TradingAgent.Research;
 using TradingAgent.Watchlist;
 
@@ -46,6 +47,7 @@ public sealed class ScanWatchlistTool : BaseTool
     private readonly CandleHistoryProvider _history;
     private readonly MonitoredUniverse _universe;
     private readonly IOptions<TradingAgentOptions> _options;
+    private readonly IMarketCalendar _calendar;
     private readonly ILogger<ScanWatchlistTool> _logger;
 
     public ScanWatchlistTool(
@@ -53,12 +55,14 @@ public sealed class ScanWatchlistTool : BaseTool
         CandleHistoryProvider history,
         MonitoredUniverse universe,
         IOptions<TradingAgentOptions> options,
+        IMarketCalendar calendar,
         ILogger<ScanWatchlistTool> logger)
     {
         _dataClient = dataClient;
         _history = history;
         _universe = universe;
         _options = options;
+        _calendar = calendar;
         _logger = logger;
     }
 
@@ -146,7 +150,8 @@ public sealed class ScanWatchlistTool : BaseTool
     private sealed record Candidate(
         TechnicalSnapshot Snapshot,
         MultiTimeframeView Multi,
-        HoldingInput? Holding);
+        HoldingInput? Holding,
+        LiveVolumeReading? LiveVolume = null);
 
     protected override async Task<ToolResult> ExecuteInternalAsync(Dictionary<string, object?> arguments)
     {
@@ -245,6 +250,13 @@ public sealed class ScanWatchlistTool : BaseTool
         var technicalOptions = TechnicalOptions.From(scan);
         var analyzed = new List<Candidate>();
 
+        // How far through today's trading the scan runs, read once. While today's bar forms, its volume
+        // is reported paced to a whole session: the snapshot's ratio sets a part day against whole days.
+        var market = _calendar.GetStatus();
+        var pktToday = DateOnly.FromDateTime(market.PktNow);
+        var sessionProgress = LiveVolume.SessionProgress(
+            _calendar.SessionsOn(pktToday), TimeOnly.FromDateTime(market.PktNow));
+
         foreach (var symbol in universe)
         {
             if (!history.Series.TryGetValue(symbol, out var candles) || candles.Count == 0)
@@ -278,7 +290,9 @@ public sealed class ScanWatchlistTool : BaseTool
             var multi = MultiTimeframeAnalyzer.Analyze(
                 symbol, candles, technicalOptions, scan.ConfluenceTolerancePercent);
 
-            analyzed.Add(new Candidate(snapshot, multi, holdings.GetValueOrDefault(symbol)));
+            // A forming bar dated other than today cannot be paced against today's sessions.
+            var liveVolume = LiveVolume.Read(candles, candles[^1].Date == pktToday ? sessionProgress : null);
+            analyzed.Add(new Candidate(snapshot, multi, holdings.GetValueOrDefault(symbol), liveVolume));
         }
 
         // ── Rank ──────────────────────────────────────────────────────────────
@@ -371,6 +385,12 @@ public sealed class ScanWatchlistTool : BaseTool
             notes.Add($"Per-symbol watchlist table omitted for {analyzed.Count} symbols; " +
                       "call analyze_candles for any individual symbol.");
 
+        if (analyzed.Any(a => a.LiveVolume is { SettledAverage: not null }))
+            notes.Add("Today's session is still forming, so volume_ratio is today's volume so far paced to a "
+                    + "whole session (volume_projected) against the 30-session settled average. It is null "
+                    + "while volume_pace is 'too_early': too little of the session has run to judge volume. "
+                    + "Do not read a missing ratio as thin volume.");
+
         var latest = history.Sessions.Count > 0 ? history.Sessions[^1] : (DateOnly?)null;
 
         return ToolResult.Ok(JsonSerializer.Serialize(new
@@ -383,7 +403,9 @@ public sealed class ScanWatchlistTool : BaseTool
             {
                 sessions_loaded = history.Sessions.Count,
                 latest_settled_session = latest?.ToString("yyyy-MM-dd"),
-                live_bar_used = analyzed.Any(a => a.Snapshot.UsesLiveBar)
+                live_bar_used = analyzed.Any(a => a.Snapshot.UsesLiveBar),
+                // Share of today's trading time gone (0–1); null on a day with no session.
+                session_progress = sessionProgress
             },
             thresholds = new
             {
@@ -468,7 +490,12 @@ public sealed class ScanWatchlistTool : BaseTool
             trend = s.Trend,
             rsi14 = s.Rsi14,
             atr_percent = s.AtrPercent,
-            volume_ratio = s.VolumeRatio,
+            // Today's volume paced to a whole session while the bar forms (null while it is too early
+            // to tell); otherwise the settled day's ratio. See the note the scan adds when paced.
+            volume_ratio = LiveVolume.FairRatio(s.VolumeRatio, candidate.LiveVolume),
+            volume_so_far = candidate.LiveVolume?.SoFar,
+            volume_projected = candidate.LiveVolume?.Projected,
+            volume_pace = candidate.LiveVolume?.State,
             average_volume_30d = s.AverageVolume,
             consecutive_down_days = s.ConsecutiveDownDays,
             consecutive_up_days = s.ConsecutiveUpDays,
