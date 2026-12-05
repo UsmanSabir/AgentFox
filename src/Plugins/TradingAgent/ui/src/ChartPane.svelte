@@ -19,6 +19,7 @@
     detailCardPosition, markerDetailsByTime, markerPlacement, markerShape, type MarkerDetailLine
   } from './chartOverlayMarkers';
   import { rsiTipPosition, rsiZone, type RsiZone } from './chartRsiTip';
+  import { closeNotes, freshness, planDrifted, volumeTile } from './chartReadout';
   import {
     trading, CHART_INTERVALS,
     type ArmOrderDialogContext, type CandleArchiveStatus, type ChartData, type ChartInterval,
@@ -1014,7 +1015,12 @@
     // concrete colors when it is built, so rebuild it when the host changes theme.
     const handleThemeChange = () => rebuild();
     window.addEventListener('agentfox:themechange', handleThemeChange);
-    return () => window.removeEventListener('agentfox:themechange', handleThemeChange);
+    // Keeps the freshness line's age honest between refreshes; it reads no data.
+    const clock = setInterval(() => { nowMs = Date.now(); }, 5_000);
+    return () => {
+      window.removeEventListener('agentfox:themechange', handleThemeChange);
+      clearInterval(clock);
+    };
   });
 
   onDestroy(() => {
@@ -1036,6 +1042,37 @@
   // A historical or intraday candle's range would answer a different question; absent quotes stay unknown.
   let dayHigh = $derived(livePriceView.quote?.high ?? null);
   let dayLow = $derived(livePriceView.quote?.low ?? null);
+
+  // ── Live readout: freshness, fair volume, and what the forming candle changed ──
+  let nowMs = $state(Date.now());
+  let fresh = $derived(data ? freshness({
+    usesLiveBar: data.usesLiveBar, interval: data.interval, marketOpen, retrievedAtUtc: data.retrievedAtUtc,
+    nowMs, asOf: data.snapshot.asOf, liveVolumeState: data.liveVolume?.state ?? null
+  }) : null);
+  let liveVolumeTile = $derived(data?.liveVolume ? volumeTile(data.liveVolume) : null);
+  let notes = $derived(data && data.usesLiveBar ? closeNotes({
+    thresholds: data.thresholds, rsi: data.snapshot.rsi14, zone: data.snapshot.zone,
+    trend: data.snapshot.trend, atLastClose: data.atLastClose
+  }) : {});
+  // The live price for THIS chart only: the store can briefly hold the previous symbol's quote.
+  let liveForChart = $derived(data && livePriceView.quote
+    && livePriceView.quote.symbol === data.symbol.trim().toUpperCase() ? livePriceView.quote.current ?? null : null);
+  // The plan was worked out at snapshot.close; once the live price is well away from it, it is out of date.
+  let planStale = $derived(!!data && data.usesLiveBar && marketOpen
+    && planDrifted(data.snapshot.close, liveForChart, data.snapshot.atr14));
+  // One early re-read per plan price. If the server's own price has not caught up, the minute tick
+  // carries on as before rather than asking again every few seconds.
+  let earlyRefreshFor = $state<string | null>(null);
+  $effect.pre(() => {
+    const stale = planStale, d = data, busy = loading;
+    untrack(() => {
+      if (!stale || !d || busy || typeof document === 'undefined' || document.hidden) return;
+      const key = `${d.symbol}|${d.interval}|${d.snapshot.close}`;
+      if (earlyRefreshFor === key || Date.now() - lastHistoryReloadAt < 15_000) return;
+      earlyRefreshFor = key;
+      load(true);
+    });
+  });
   let historyGap: CandleArchiveStatus['symbolsShortOfWeekly'][number] | null = $derived(symbol
     ? archive?.symbolsShortOfWeekly.find(gap => gap.symbol === symbol) ?? null
     : null);
@@ -1357,12 +1394,22 @@
           <AssessmentCard {assessment} />
         {/if}
 
+        {#if fresh}
+          <div class="fresh {fresh.tone}">
+            <i class="fresh-dot" aria-hidden="true"></i>{fresh.text}
+            {#if fresh.refresh}<button class="fresh-refresh" onclick={() => load(true)} disabled={loading}>Refresh</button>{/if}
+          </div>
+        {/if}
         <div class="metrics">
-          <div><span>Zone</span><b>{data.snapshot.zone}</b></div>
-          <div><span>RSI(14)</span><b>{data.snapshot.rsi14 ?? '—'}</b></div>
+          <div><span>Zone</span><b>{data.snapshot.zone}</b>{#if notes.zone}<small class="close-note">{notes.zone}</small>{/if}</div>
+          <div><span>RSI(14)</span><b>{data.snapshot.rsi14 ?? '—'}</b>{#if notes.rsi}<small class="close-note">{notes.rsi}</small>{/if}</div>
           <div><span>ATR(14)</span><b>{data.snapshot.atr14 ?? '—'}{#if data.snapshot.atrPercent} ({data.snapshot.atrPercent}%){/if}</b></div>
-          <div><span>Trend</span><b>{data.snapshot.trend ?? '—'}</b></div>
-          <div><span>Volume</span><b>{data.snapshot.volume.toLocaleString()}{#if data.snapshot.volumeRatio} · {data.snapshot.volumeRatio}×{/if}</b></div>
+          <div><span>Trend</span><b>{data.snapshot.trend ?? '—'}</b>{#if notes.trend}<small class="close-note">{notes.trend}</small>{/if}</div>
+          {#if liveVolumeTile}
+            <div><span>Volume</span><b>{liveVolumeTile.main}</b>{#if liveVolumeTile.sub}<small>{liveVolumeTile.sub}</small>{/if}</div>
+          {:else}
+            <div><span>Volume</span><b>{data.snapshot.volume.toLocaleString()}{#if data.snapshot.volumeRatio} · {data.snapshot.volumeRatio}×{/if}</b></div>
+          {/if}
           <div>
             <span>Weekly</span>
             <b class:danger={data.weekly.breakdown}>
@@ -1378,6 +1425,11 @@
             <span>stop {data.plan.stop ?? '—'}</span>
             <span>target {data.plan.target ?? '—'}</span>
             {#if data.plan.rewardRisk}<span class="rr">R:R {data.plan.rewardRisk}</span>{/if}
+            {#if planStale}
+              <span class="plan-basis" title="The plan was worked out at this price; the live price has moved away from it">
+                at {data.snapshot.close}{loading ? ' · updating' : ''}
+              </span>
+            {/if}
             <!-- plan.entryWeeklyConfirmed, not weekly.entryLevelConfirmed: the latter describes the
                  full-history nearest support, which may not be the level shown here. -->
             {#if data.plan.entryWeeklyConfirmed}
@@ -1613,6 +1665,16 @@
   .metrics span { color:var(--text-3); font-size:.65rem; }
   .metrics b { color:var(--text); font-size:.75rem; overflow-wrap:anywhere; }
   .metrics b.danger { color:var(--danger); }
+  .metrics small { color:var(--text-2); font-size:.64rem; overflow-wrap:anywhere; }
+  .metrics small.close-note { color:var(--warning); }
+  .fresh { display:flex; align-items:center; gap:.35rem; font-size:.66rem; color:var(--text-3); }
+  .fresh-dot { width:6px; height:6px; border-radius:50%; flex:none; background:var(--text-3); }
+  .fresh.live .fresh-dot { background:var(--success); }
+  .fresh.stale { color:var(--warning); }
+  .fresh.stale .fresh-dot { background:var(--warning); }
+  .fresh-refresh { font:inherit; color:inherit; background:none; border:0; padding:0; text-decoration:underline; cursor:pointer; }
+  .fresh-refresh:disabled { opacity:.6; cursor:default; }
+  .plan .plan-basis { color:var(--text-3); }
 
   .plan { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; font-size:.72rem; color:var(--text-2); }
   .plan b { color:var(--text); }
