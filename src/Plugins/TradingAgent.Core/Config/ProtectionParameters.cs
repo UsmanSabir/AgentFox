@@ -20,7 +20,7 @@ public static class ProtectionParameters
     [
         new("Rollout", "ProtectionFeaturesEnabled", "true / false",
             "The protection UI, alerts and proposals (coverage, exit rules, stop advice, pre-event, corporate actions, "
-            + "portfolio review, daily loss). Off by default, per account; the order safety fixes run either way.",
+            + "daily loss). Off by default, per account; the order safety fixes run either way.",
             "protectionFeatures"),
         new("Trading stop", "TradingStop", "Off / EntriesOff / FullStop",
             "EntriesOff refuses buys and keeps every sell (stops, take-profits, exits) working; FullStop sends nothing.", "tradingStop"),
