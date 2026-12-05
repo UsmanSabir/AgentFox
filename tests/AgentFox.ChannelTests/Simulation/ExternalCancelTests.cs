@@ -87,6 +87,23 @@ public sealed class ExternalCancelTests
         Assert.IsFalse(holds["a"].Holds(now, today.AddDays(1)), "a hold never outlives its session");
     }
 
+    [TestMethod]
+    [DataRow(22, 35, DisplayName = "late evening: now + 2 h would cross midnight")]
+    [DataRow(0, 20, DisplayName = "just after midnight: now − 60 min would fall on yesterday")]
+    [DataRow(11, 0, DisplayName = "mid-morning")]
+    public void TheSimulatedSittingIsInProgressAtAnyHour(int hour, int minute)
+    {
+        // The scenarios below run on the real clock; their sitting must be in progress whenever they run.
+        var pktNow = new DateTime(2026, 12, 4, hour, minute, 0);
+        var calendar = new SimCalendar();
+        calendar.SittingFrom(minutesAgo: 60, pktNow);
+
+        var start = ExternalCancels.SittingStartUtc(calendar.Sittings, pktNow);
+
+        Assert.IsNotNull(start, $"no sitting in progress at {pktNow:HH:mm} PKT");
+        Assert.IsTrue(start <= pktNow.AddHours(-5), "the sitting opened before now");
+    }
+
     // ── Against the real worker and a simulated broker ──────────────────────────
 
     [TestMethod]
