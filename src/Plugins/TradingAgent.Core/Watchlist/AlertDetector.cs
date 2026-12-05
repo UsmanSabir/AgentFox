@@ -49,17 +49,60 @@ namespace TradingAgent.Watchlist;
 /// </summary>
 public static class AlertDetector
 {
+    /// <summary>
+    /// Whether a break has the volume behind it.
+    ///
+    /// <para>
+    /// <b>While today's daily bar forms, the paced figure decides, and no figure means wait.</b> The
+    /// snapshot's ratio divides the day's volume so far by whole days, so a break at 11:00 on heavy
+    /// trading read as thin and was held back until late in the day. The paced ratio compares like with
+    /// like. Before enough of the session has run to pace it (<see cref="LiveVolume.MinSessionProgress"/>),
+    /// or when the session cannot be read, there is no evidence of volume yet, and a break is not called
+    /// on no evidence (owner, 2026-12-05). It is re-judged on every pass, so it fires once the session
+    /// has run long enough and the volume is there.
+    /// </para>
+    ///
+    /// <para>
+    /// A settled bar keeps the rule it always had. So does a stock with no settled volume average at
+    /// all: there is nothing to compare against at any hour, and holding its breaks forever would
+    /// silence them.
+    /// </para>
+    /// </summary>
+    public static bool VolumeConfirmed(
+        TechnicalSnapshot snapshot, LiveVolumeReading? liveVolume, MonitorThresholds thresholds)
+    {
+        if (liveVolume is { SettledAverage: not null })
+            return liveVolume.Ratio is { } paced && paced >= thresholds.VolumeConfirmRatio;
+
+        return snapshot.VolumeRatio is null || snapshot.VolumeRatio >= thresholds.VolumeConfirmRatio;
+    }
+
+    private static string VolumeWords(TechnicalSnapshot snapshot, LiveVolumeReading? liveVolume) =>
+        liveVolume is { SettledAverage: not null } live
+            ? live.State switch
+            {
+                LiveVolumeState.OnPace when live.Ratio is { } r => $" on pace for {r}× average volume",
+                LiveVolumeState.DayComplete when live.Ratio is { } r => $" on {r}× average volume",
+                _ => ""
+            }
+            : snapshot.VolumeRatio is { } v ? $" on {v}× average volume" : "";
+
     /// <param name="nowUtc">
     /// This pass's moment. Passed in rather than read from the clock so confirmation is reproducible:
     /// the rule is now "has this held for long enough", which cannot be tested at all if the function
     /// decides what "now" is.
+    /// </param>
+    /// <param name="liveVolume">
+    /// Today's forming daily bar's volume, paced to the session (<see cref="LiveVolume.Read"/>), or null
+    /// when the last bar is settled. See <see cref="VolumeConfirmed"/>.
     /// </param>
     public static AlertDetection Detect(
         SymbolMonitorState previous,
         TechnicalSnapshot snapshot,
         MultiTimeframeView? multi,
         MonitorThresholds thresholds,
-        DateTime nowUtc)
+        DateTime nowUtc,
+        LiveVolumeReading? liveVolume = null)
     {
         var symbol = snapshot.Symbol;
         var candidates = new Dictionary<AlertKind, Candidate>();
@@ -68,8 +111,8 @@ public static class AlertDetector
         var close = snapshot.Close;
         var support = snapshot.NearestSupport;
         var resistance = snapshot.NearestResistance;
-        var volumeConfirmed = snapshot.VolumeRatio is null
-            || snapshot.VolumeRatio >= thresholds.VolumeConfirmRatio;
+        var volumeConfirmed = VolumeConfirmed(snapshot, liveVolume, thresholds);
+        var volumeWords = VolumeWords(snapshot, liveVolume);
 
         var smaRelation = snapshot.Sma20 is { } fast && snapshot.Sma50 is { } slow
             ? fast >= slow ? "above" : "below"
@@ -126,7 +169,7 @@ public static class AlertDetector
                 resistance,
                 $"{symbol} broke down through {resistance} to {close} — a fresh "
                 + $"{snapshot.Bars}-bar range low after {snapshot.ConsecutiveDownDays} down bar(s)"
-                + (snapshot.VolumeRatio is { } v1 ? $" on {v1}× average volume" : "") + ".");
+                + volumeWords + ".");
         }
 
         if (snapshot.MakesNewRangeHigh
@@ -139,7 +182,7 @@ public static class AlertDetector
                 support,
                 $"{symbol} broke out above {support} to {close} — a fresh "
                 + $"{snapshot.Bars}-bar range high after {snapshot.ConsecutiveUpDays} up bar(s)"
-                + (snapshot.VolumeRatio is { } v2 ? $" on {v2}× average volume" : "") + ".");
+                + volumeWords + ".");
         }
 
         // ── Edges: fire on the pass they are visible ──────────────────────────
