@@ -20,6 +20,10 @@
   } from './chartOverlayMarkers';
   import { rsiTipPosition, rsiZone, type RsiZone } from './chartRsiTip';
   import {
+    closeNotes, dropInAtr, freshness, gapToAverage, planContext, planDrifted, priceChanges, signedPercent,
+    trendWords, volumeTile
+  } from './chartReadout';
+  import {
     trading, CHART_INTERVALS,
     type ArmOrderDialogContext, type CandleArchiveStatus, type ChartData, type ChartInterval,
     type StockAssessment
@@ -1014,7 +1018,12 @@
     // concrete colors when it is built, so rebuild it when the host changes theme.
     const handleThemeChange = () => rebuild();
     window.addEventListener('agentfox:themechange', handleThemeChange);
-    return () => window.removeEventListener('agentfox:themechange', handleThemeChange);
+    // Keeps the freshness line's age honest between refreshes; it reads no data.
+    const clock = setInterval(() => { nowMs = Date.now(); }, 5_000);
+    return () => {
+      window.removeEventListener('agentfox:themechange', handleThemeChange);
+      clearInterval(clock);
+    };
   });
 
   onDestroy(() => {
@@ -1036,6 +1045,50 @@
   // A historical or intraday candle's range would answer a different question; absent quotes stay unknown.
   let dayHigh = $derived(livePriceView.quote?.high ?? null);
   let dayLow = $derived(livePriceView.quote?.low ?? null);
+
+  // ── Live readout: freshness, fair volume, and what the forming candle changed ──
+  let nowMs = $state(Date.now());
+  let fresh = $derived(data ? freshness({
+    usesLiveBar: data.usesLiveBar, interval: data.interval, marketOpen, retrievedAtUtc: data.retrievedAtUtc,
+    nowMs, asOf: data.snapshot.asOf, liveVolumeState: data.liveVolume?.state ?? null
+  }) : null);
+  let liveVolumeTile = $derived(data?.liveVolume ? volumeTile(data.liveVolume) : null);
+  let notes = $derived(data && data.usesLiveBar ? closeNotes({
+    thresholds: data.thresholds, rsi: data.snapshot.rsi14, zone: data.snapshot.zone,
+    trend: data.snapshot.trend, atLastClose: data.atLastClose
+  }) : {});
+  // The live price for THIS chart only: the store can briefly hold the previous symbol's quote.
+  let liveForChart = $derived(data && livePriceView.quote
+    && livePriceView.quote.symbol === data.symbol.trim().toUpperCase() ? livePriceView.quote.current ?? null : null);
+  // The plan was worked out at snapshot.close; once the live price is well away from it, it is out of date.
+  let planStale = $derived(!!data && data.usesLiveBar && marketOpen
+    && planDrifted(data.snapshot.close, liveForChart, data.snapshot.atr14));
+
+  // ── Context for the decision: what the labels are made of ──
+  // Distances are from snapshot.close, the price the trend label itself was read at, so a sign
+  // never disagrees with the words above it.
+  let smaGaps = $derived(data ? {
+    sma20: gapToAverage(data.snapshot.close, data.snapshot.sma20),
+    sma50: gapToAverage(data.snapshot.close, data.snapshot.sma50)
+  } : null);
+  // Sessions only mean something on the daily chart; an intraday bar count would not read as days.
+  let changes = $derived(data?.interval === '1D' ? priceChanges(data.candles, liveForChart) : null);
+  let planCtx = $derived(data ? planContext(data.plan) : null);
+  // ATR is per bar, so only the daily chart's ATR is a day's move.
+  let dailyAtr = $derived(data?.interval === '1D' ? data.snapshot.atr14 : null);
+  // One early re-read per plan price. If the server's own price has not caught up, the minute tick
+  // carries on as before rather than asking again every few seconds.
+  let earlyRefreshFor = $state<string | null>(null);
+  $effect.pre(() => {
+    const stale = planStale, d = data, busy = loading;
+    untrack(() => {
+      if (!stale || !d || busy || typeof document === 'undefined' || document.hidden) return;
+      const key = `${d.symbol}|${d.interval}|${d.snapshot.close}`;
+      if (earlyRefreshFor === key || Date.now() - lastHistoryReloadAt < 15_000) return;
+      earlyRefreshFor = key;
+      load(true);
+    });
+  });
   let historyGap: CandleArchiveStatus['symbolsShortOfWeekly'][number] | null = $derived(symbol
     ? archive?.symbolsShortOfWeekly.find(gap => gap.symbol === symbol) ?? null
     : null);
@@ -1357,12 +1410,48 @@
           <AssessmentCard {assessment} />
         {/if}
 
+        {#if fresh}
+          <div class="fresh {fresh.tone}">
+            <i class="fresh-dot" aria-hidden="true"></i>{fresh.text}
+            {#if fresh.refresh}<button class="fresh-refresh" onclick={() => load(true)} disabled={loading}>Refresh</button>{/if}
+          </div>
+        {/if}
         <div class="metrics">
-          <div><span>Zone</span><b>{data.snapshot.zone}</b></div>
-          <div><span>RSI(14)</span><b>{data.snapshot.rsi14 ?? '—'}</b></div>
-          <div><span>ATR(14)</span><b>{data.snapshot.atr14 ?? '—'}{#if data.snapshot.atrPercent} ({data.snapshot.atrPercent}%){/if}</b></div>
-          <div><span>Trend</span><b>{data.snapshot.trend ?? '—'}</b></div>
-          <div><span>Volume</span><b>{data.snapshot.volume.toLocaleString()}{#if data.snapshot.volumeRatio} · {data.snapshot.volumeRatio}×{/if}</b></div>
+          <div><span>Zone</span><b>{data.snapshot.zone}</b>{#if notes.zone}<small class="close-note">{notes.zone}</small>{/if}</div>
+          <div><span>RSI(14)</span><b>{data.snapshot.rsi14 ?? '—'}</b>{#if notes.rsi}<small class="close-note">{notes.rsi}</small>{/if}</div>
+          <div><span>ATR(14)</span><b>{data.snapshot.atr14 ?? '—'}{#if data.snapshot.atrPercent}{` (${data.snapshot.atrPercent}%)`}{/if}</b></div>
+          <div class="wide" title={data.snapshot.trend ?? undefined}>
+            <span>Trend</span><b>{data.snapshot.trend ? trendWords(data.snapshot.trend) : '—'}</b>
+            <!-- The key matches the two lines on the chart, so it also says which line is which. -->
+            {#if data.snapshot.sma20 != null}
+              <small class="sma" title="20-bar average · price is {smaGaps?.sma20 != null ? signedPercent(smaGaps.sma20) : '—'} from it">
+                <i class="key sma20" aria-hidden="true"></i>SMA20 {data.snapshot.sma20}{#if smaGaps?.sma20 != null}{` · ${signedPercent(smaGaps.sma20)}`}{/if}
+              </small>
+            {/if}
+            {#if data.snapshot.sma50 != null}
+              <small class="sma" title="50-bar average · price is {smaGaps?.sma50 != null ? signedPercent(smaGaps.sma50) : '—'} from it">
+                <i class="key sma50" aria-hidden="true"></i>SMA50 {data.snapshot.sma50}{#if smaGaps?.sma50 != null}{` · ${signedPercent(smaGaps.sma50)}`}{/if}
+              </small>
+            {/if}
+            {#if notes.trend}<small class="close-note">{notes.trend}</small>{/if}
+          </div>
+          {#if changes}
+            <div title="Price change over the last 1, 5 and 20 sessions">
+              <span>Change</span>
+              <b class="changes">
+                {#each changes as c}
+                  <em class="period">{c.label}</em>
+                  <em class:up={c.percent != null && c.percent > 0} class:down={c.percent != null && c.percent < 0}
+                    >{c.percent == null ? '—' : signedPercent(c.percent)}</em>
+                {/each}
+              </b>
+            </div>
+          {/if}
+          {#if liveVolumeTile}
+            <div><span>Volume</span><b>{liveVolumeTile.main}</b>{#if liveVolumeTile.sub}<small>{liveVolumeTile.sub}</small>{/if}</div>
+          {:else}
+            <div><span>Volume</span><b>{data.snapshot.volume.toLocaleString()}{#if data.snapshot.volumeRatio}{` · ${data.snapshot.volumeRatio}×`}{/if}</b></div>
+          {/if}
           <div>
             <span>Weekly</span>
             <b class:danger={data.weekly.breakdown}>
@@ -1375,9 +1464,21 @@
           <div class="plan">
             <b>Plan</b>
             <span>entry {data.plan.entry}</span>
-            <span>stop {data.plan.stop ?? '—'}</span>
-            <span>target {data.plan.target ?? '—'}</span>
-            {#if data.plan.rewardRisk}<span class="rr">R:R {data.plan.rewardRisk}</span>{/if}
+            <span>stop {data.plan.stop ?? '—'}{#if planCtx?.stopRule}<em class="plan-rule">{` · ${planCtx.stopRule}`}</em>{/if}</span>
+            <span>target {data.plan.target ?? '—'}{#if data.plan.target != null}<em class="plan-rule">{' · resistance'}</em>{/if}</span>
+            {#if data.plan.rewardRisk}
+              <span class="rr" class:low={planCtx?.rewardLow}
+                title={planCtx?.rewardLow ? 'Under 2:1 — the target pays less than twice what the stop risks' : 'Reward per unit of risk at the target'}
+              >R:R {data.plan.rewardRisk}</span>
+            {/if}
+            {#if planCtx?.twoToOne != null}
+              <span class="plan-basis">2:1 needs {planCtx.twoToOne}, past resistance</span>
+            {/if}
+            {#if planStale}
+              <span class="plan-basis" title="The plan was worked out at this price; the live price has moved away from it">
+                at {data.snapshot.close}{loading ? ' · updating' : ''}
+              </span>
+            {/if}
             <!-- plan.entryWeeklyConfirmed, not weekly.entryLevelConfirmed: the latter describes the
                  full-history nearest support, which may not be the level shown here. -->
             {#if data.plan.entryWeeklyConfirmed}
@@ -1404,13 +1505,17 @@
         <div class="drop-guard">
           <b><TrendingDown size={12} /> Sell if it drops</b>
           {#each [2, 3, 5, 10] as percent}
+            {@const atrs = dropInAtr(percent, displayedPrice ?? data.snapshot.close, dailyAtr)}
             <button
               class="drop-btn"
               onclick={() => armPercentDrop(percent)}
-              title="Arm a trailing SELL that fires if {symbol} falls {percent}% from its highest point — at market, so it fills"
+              title="Arm a trailing SELL that fires if {symbol} falls {percent}% from its highest point — at market, so it fills{atrs != null
+                ? ` · ${atrs} ATR${atrs < 1 ? ', less than an ordinary day’s move, so noise can trigger it' : ''}`
+                : ''}"
             >
               −{percent}%
               <em>{(Math.round((displayedPrice ?? data.snapshot.close) * (1 - percent / 100) * 100) / 100)}</em>
+              {#if atrs != null}<small class="atrs" class:noise={atrs < 1}>{atrs} ATR</small>{/if}
             </button>
           {/each}
           <span class="drop-hint">trailing · follows the price up</span>
@@ -1613,6 +1718,30 @@
   .metrics span { color:var(--text-3); font-size:.65rem; }
   .metrics b { color:var(--text); font-size:.75rem; overflow-wrap:anywhere; }
   .metrics b.danger { color:var(--danger); }
+  .metrics small { color:var(--text-2); font-size:.64rem; overflow-wrap:anywhere; }
+  .metrics small.close-note { color:var(--warning); }
+  .fresh { display:flex; align-items:center; gap:.35rem; font-size:.66rem; color:var(--text-3); }
+  .fresh-dot { width:6px; height:6px; border-radius:50%; flex:none; background:var(--text-3); }
+  .fresh.live .fresh-dot { background:var(--success); }
+  .fresh.stale { color:var(--warning); }
+  .fresh.stale .fresh-dot { background:var(--warning); }
+  .fresh-refresh { font:inherit; color:inherit; background:none; border:0; padding:0; text-decoration:underline; cursor:pointer; }
+  .fresh-refresh:disabled { opacity:.6; cursor:default; }
+  .plan .plan-basis { color:var(--text-3); }
+  .plan .plan-rule { color:var(--text-3); font-style:normal; }
+  .plan .rr.low { color:var(--warning); }
+  .metrics small.sma { display:flex; align-items:center; gap:.3rem; }
+  /* Drawn like the chart's own lines: SMA20 solid, SMA50 dashed. */
+  .key { width:12px; flex:none; border-top:2px solid var(--primary); }
+  .key.sma50 { border-top:2px dashed var(--accent); }
+  .metrics div.wide { grid-column:span 2; }
+  .metrics b.changes { display:grid; grid-template-columns:auto 1fr; column-gap:.4rem; }
+  .changes em { font-style:normal; font-variant-numeric:tabular-nums; }
+  .changes em.period { color:var(--text-3); font-weight:400; font-size:.64rem; align-self:center; }
+  .changes em.up { color:var(--success); }
+  .changes em.down { color:var(--danger); }
+  .drop-btn small.atrs { color:var(--text-3); font-weight:400; font-size:.6rem; }
+  .drop-btn small.atrs.noise { color:var(--warning); }
 
   .plan { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; font-size:.72rem; color:var(--text-2); }
   .plan b { color:var(--text); }

@@ -208,7 +208,13 @@ public static class TechnicalAnalyzer
             reasons.Add($"ATR(14) {atr} ({AtrPercent(atr, last.Close)}% of price).");
 
         decimal? volumeRatio = avgVolume is > 0 ? Round((decimal)last.Volume / avgVolume.Value) : null;
-        if (volumeRatio is not null)
+        // A forming bar's volume is a part of the period set against whole ones: quoting that ratio
+        // reads a busy morning as a dead day. Say what is known instead. VolumeRatio itself is kept,
+        // because alerts, scans and strategies are calibrated against it.
+        if (volumeRatio is not null && last.IsLive)
+            reasons.Add($"Volume so far {last.Volume:N0}: this {period} is still trading, so it is not yet "
+                        + $"comparable with the 30-{unit} average {avgVolume:N0}.");
+        else if (volumeRatio is not null)
             reasons.Add($"Volume {last.Volume:N0} is {volumeRatio}× the 30-{unit} average {avgVolume:N0}.");
 
         if (down > 0) reasons.Add($"{down} consecutive down {period}(s).");
