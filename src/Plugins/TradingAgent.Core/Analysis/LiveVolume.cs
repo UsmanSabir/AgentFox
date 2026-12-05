@@ -119,6 +119,14 @@ public static class LiveVolume
         return new(soFar, average, progress, projected, RatioOf(projected, average), LiveVolumeState.OnPace);
     }
 
+    /// <summary>
+    /// The volume ratio to report for a bar: the paced one while today's daily bar forms against a
+    /// settled average (null until enough of the session has run to tell), otherwise the snapshot's own,
+    /// which for a settled bar is already a whole day against whole days.
+    /// </summary>
+    public static decimal? FairRatio(decimal? snapshotRatio, LiveVolumeReading? reading) =>
+        reading is { SettledAverage: not null } ? reading.Ratio : snapshotRatio;
+
     private static decimal? RatioOf(long volume, long? average) =>
         average is > 0 ? Math.Round((decimal)volume / average.Value, 2) : null;
 }

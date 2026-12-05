@@ -120,6 +120,36 @@ public sealed class LiveVolumeTests
             "A whole day against whole days is already a fair ratio; the snapshot's own figure stands.");
     }
 
+    // ── The ratio a reader is given ─────────────────────────────────────────
+
+    [TestMethod]
+    public void FairRatio_WhileTheDayForms_IsThePacedOne()
+    {
+        // Half the day gone, 100,000 traded against a 200,000 average: 0.5× raw, 1× paced.
+        var reading = LiveVolume.Read(Days(30, 200_000, liveVolume: 100_000), 0.5m);
+
+        Assert.AreEqual(1m, LiveVolume.FairRatio(snapshotRatio: 0.5m, reading));
+    }
+
+    [TestMethod]
+    public void FairRatio_TooEarly_IsUnknownRatherThanThin()
+    {
+        var reading = LiveVolume.Read(Days(30, 200_000, liveVolume: 10_000), 0.05m);
+
+        Assert.IsNull(LiveVolume.FairRatio(snapshotRatio: 0.05m, reading),
+            "A part-day ratio this early would read as very thin volume; it is no evidence either way.");
+    }
+
+    [TestMethod]
+    public void FairRatio_ForASettledDayOrNoAverage_IsTheSnapshots()
+    {
+        Assert.AreEqual(1.4m, LiveVolume.FairRatio(1.4m, reading: null));
+
+        var noHistory = LiveVolume.Read(Days(0, 0, liveVolume: 50_000), 0.5m);
+        Assert.IsNull(noHistory!.SettledAverage);
+        Assert.AreEqual(0.7m, LiveVolume.FairRatio(0.7m, noHistory));
+    }
+
     private static List<PsxCandle> Days(int settled, long volume, long? liveVolume)
     {
         var start = new DateOnly(2026, 1, 5);

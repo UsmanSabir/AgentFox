@@ -468,6 +468,7 @@ public sealed class TradingAgentRuntime
                 services.GetRequiredService<CandleHistoryProvider>(),
                 services.GetRequiredService<MonitoredUniverse>(),
                 agentOptions,
+                calendar,
                 loggers.CreateLogger<ScanWatchlistTool>()),
             new ManageCandleArchiveTool(
                 services.GetRequiredService<CandleBackfillRunner>(),
