@@ -651,6 +651,8 @@ export interface ChartData {
     stop: number | null;
     target: number | null;
     rewardRisk: number | null;
+    /** The stop rule: the stop sits this many ATRs under the entry level. Absent from older servers. */
+    stopAtrMultiple?: number;
     /**
      * Whether THIS plan's entry level is confirmed on the weekly chart. Distinct from
      * `weekly.entryLevelConfirmed`, which is computed against the full archived history and can refer

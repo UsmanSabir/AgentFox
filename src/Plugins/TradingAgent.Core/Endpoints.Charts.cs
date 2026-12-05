@@ -246,6 +246,9 @@ public sealed partial class TradingCoreEndpoints
                         stop = snapshot.SuggestedStop,
                         target = snapshot.SuggestedTarget,
                         rewardRisk = snapshot.RewardRiskRatio,
+                        // The stop rule, so the readout can name it: the stop sits this many ATRs under
+                        // the entry level (TechnicalAnalyzer).
+                        stopAtrMultiple = technical.StopAtrMultiple,
                         // Confirmation of THIS plan's entry level. Deliberately not
                         // weekly.entryLevelConfirmed: that one is computed against the full archived
                         // history, whose nearest support can differ from the level shown for the
