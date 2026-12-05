@@ -651,6 +651,8 @@ export interface ChartData {
     stop: number | null;
     target: number | null;
     rewardRisk: number | null;
+    /** The stop rule: the stop sits this many ATRs under the entry level. Absent from older servers. */
+    stopAtrMultiple?: number;
     /**
      * Whether THIS plan's entry level is confirmed on the weekly chart. Distinct from
      * `weekly.entryLevelConfirmed`, which is computed against the full archived history and can refer
@@ -693,6 +695,27 @@ export interface ChartData {
     nearestResistance: number | null;
     notes: string[];
   };
+  /**
+   * Today's forming daily bar's volume, paced to the share of the day's trading time gone and set
+   * against whole settled days. Null unless the last daily bar is still forming. `snapshot.volumeRatio`
+   * divides the part day by whole days and is kept for the agent's own reasons.
+   */
+  liveVolume?: {
+    soFar: number;
+    settledAverage: number | null;
+    sessionProgress: number | null;
+    projected: number | null;
+    ratio: number | null;
+    state: 'TooEarly' | 'OnPace' | 'DayComplete' | 'Unknown';
+  } | null;
+  /** The reading at the last settled close, while today's daily bar is forming; null otherwise. */
+  atLastClose?: {
+    asOf: string;
+    close: number;
+    zone: string;
+    trend: string | null;
+    rsi14: number | null;
+  } | null;
   retrievedAtUtc: string;
   warnings: string[];
 }

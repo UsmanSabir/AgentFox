@@ -154,6 +154,110 @@ public sealed class AlertDetectorTests
 
         var alert = pass2.Fired.Single(a => a.Kind == AlertKind.ResistanceBreakout);
         Assert.AreEqual(100m, alert.LevelPrice, "The reported level is the one just cleared.");
+        StringAssert.Contains(alert.Summary, "on 2× average volume");
+    }
+
+    // ── Break volume while today's bar is still forming ──────────────────────
+    // The snapshot's VolumeRatio compares a part day with whole days, so mid-session the monitor hands
+    // in a paced reading and the break is judged on that instead.
+
+    private static TechnicalSnapshot Breakout(decimal partDayRatio) => Snapshot(
+        setup: TradeSetup.Wait, zone: PriceZone.UpperRange,
+        close: 101m, support: 100m, upDays: 2, newRangeHigh: true,
+        volumeRatio: partDayRatio, usesLiveBar: true);
+
+    private static AlertDetection TwoPasses(TechnicalSnapshot snapshot, LiveVolumeReading? live)
+    {
+        var state = Established(zone: PriceZone.AtResistance, setup: TradeSetup.Wait);
+        var pass1 = AlertDetector.Detect(state, snapshot, null, Thresholds, NextPassAt(state), live);
+        return AlertDetector.Detect(
+            pass1.NextState, snapshot, null, Thresholds, NextPassAt(pass1.NextState), live);
+    }
+
+    [TestMethod]
+    public void Breakout_TooEarlyInTheSession_Waits()
+    {
+        // 10% of the way through the day: even a big part-day ratio says nothing yet.
+        var live = new LiveVolumeReading(
+            SoFar: 300_000, SettledAverage: 1_000_000, SessionProgress: 0.10m,
+            Projected: null, Ratio: null, State: LiveVolumeState.TooEarly);
+
+        var result = TwoPasses(Breakout(partDayRatio: 2m), live);
+
+        Assert.IsFalse(result.Fired.Any(a => a.Kind == AlertKind.ResistanceBreakout),
+            "With no volume evidence yet the break waits, rather than counting as confirmed.");
+    }
+
+    [TestMethod]
+    public void Breakout_OnPaceAboveTheThreshold_Fires_EvenWhenThePartDayRatioLooksThin()
+    {
+        // Half the day gone, 0.8M traded against a 1M average: thin as a raw ratio, 1.6× paced.
+        var live = new LiveVolumeReading(
+            SoFar: 800_000, SettledAverage: 1_000_000, SessionProgress: 0.5m,
+            Projected: 1_600_000, Ratio: 1.6m, State: LiveVolumeState.OnPace);
+
+        var result = TwoPasses(Breakout(partDayRatio: 0.8m), live);
+
+        var alert = result.Fired.Single(a => a.Kind == AlertKind.ResistanceBreakout);
+        StringAssert.Contains(alert.Summary, "on pace for 1.6× average volume");
+    }
+
+    [TestMethod]
+    public void Breakout_OnPaceBelowTheThreshold_IsNotConfirmed()
+    {
+        var live = new LiveVolumeReading(
+            SoFar: 450_000, SettledAverage: 1_000_000, SessionProgress: 0.5m,
+            Projected: 900_000, Ratio: 0.9m, State: LiveVolumeState.OnPace);
+
+        var result = TwoPasses(Breakout(partDayRatio: 2m), live);
+
+        Assert.IsFalse(result.Fired.Any(a => a.Kind == AlertKind.ResistanceBreakout),
+            "The paced figure is what decides, not the raw part-day ratio.");
+    }
+
+    [TestMethod]
+    public void Breakout_AfterTheClose_UsesTheWholeDay()
+    {
+        var live = new LiveVolumeReading(
+            SoFar: 1_500_000, SettledAverage: 1_000_000, SessionProgress: 1m,
+            Projected: 1_500_000, Ratio: 1.5m, State: LiveVolumeState.DayComplete);
+
+        var result = TwoPasses(Breakout(partDayRatio: 1.5m), live);
+
+        var alert = result.Fired.Single(a => a.Kind == AlertKind.ResistanceBreakout);
+        StringAssert.Contains(alert.Summary, "on 1.5× average volume");
+    }
+
+    [TestMethod]
+    public void Breakout_WithNoSettledAverage_KeepsTheOldRule()
+    {
+        // A listing too new to have an average: nothing to pace against, so the snapshot decides.
+        var live = new LiveVolumeReading(
+            SoFar: 500_000, SettledAverage: null, SessionProgress: 0.5m,
+            Projected: null, Ratio: null, State: LiveVolumeState.OnPace);
+
+        var result = TwoPasses(Breakout(partDayRatio: 2m), live);
+
+        Assert.IsTrue(result.Fired.Any(a => a.Kind == AlertKind.ResistanceBreakout));
+    }
+
+    [TestMethod]
+    public void SupportBreak_TooEarlyInTheSession_Waits()
+    {
+        var state = Established(zone: PriceZone.AtSupport, setup: TradeSetup.Wait);
+        var breakdown = Snapshot(
+            setup: TradeSetup.AvoidBreakdown, zone: PriceZone.AtSupport,
+            close: 92m, resistance: 100m, downDays: 2, newRangeLow: true,
+            volumeRatio: 2m, usesLiveBar: true);
+        var live = new LiveVolumeReading(
+            SoFar: 300_000, SettledAverage: 1_000_000, SessionProgress: 0.05m,
+            Projected: null, Ratio: null, State: LiveVolumeState.TooEarly);
+
+        var pass1 = AlertDetector.Detect(state, breakdown, null, Thresholds, NextPassAt(state), live);
+        var pass2 = AlertDetector.Detect(
+            pass1.NextState, breakdown, null, Thresholds, NextPassAt(pass1.NextState), live);
+
+        Assert.IsFalse(pass2.Fired.Any(a => a.Kind == AlertKind.SupportBreak));
     }
 
     // ── Other transitions ────────────────────────────────────────────────────

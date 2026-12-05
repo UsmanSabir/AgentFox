@@ -66,6 +66,7 @@ public sealed partial class TradingCoreEndpoints
             MonitoredUniverse universe,
             ITradingRepository repository,
             ChartOverlayCollector overlayCollector,
+            IMarketCalendar calendar,
             IOptions<TradingAgentOptions> options,
             ILogger<TradingCoreEndpoints> logger,
             CancellationToken ct) =>
@@ -128,6 +129,37 @@ public sealed partial class TradingCoreEndpoints
 
                 var technical = TechnicalOptions.From(options.Value.Scan);
                 var snapshot = result.Snapshot;
+
+                // Today's forming DAILY bar, read two ways a person deciding mid-session needs.
+                // Volume paced to the share of the day's trading time gone, against whole days only
+                // (the snapshot's ratio divides a part day by whole ones). And the reading as it stood
+                // at the last close, so the chart can say when the unfinished candle changes the
+                // meaning of a tile. Neither touches the snapshot that alerts and strategies read.
+                LiveVolumeReading? liveVolume = null;
+                TechnicalSnapshot? atLastClose = null;
+                var formingDaily = candles.Count > 1
+                    && result.IntervalMinutes == PsxCandle.DailyIntervalMinutes
+                    && candles[^1].IsLive;
+                if (formingDaily)
+                {
+                    var status = calendar.GetStatus();
+                    var today = DateOnly.FromDateTime(status.PktNow);
+                    // A live bar dated other than today cannot be paced against today's sessions.
+                    var progress = candles[^1].Date == today
+                        ? LiveVolume.SessionProgress(calendar.SessionsOn(today), TimeOnly.FromDateTime(status.PktNow))
+                        : null;
+                    liveVolume = LiveVolume.Read(candles, progress);
+
+                    // The same window length, ending at the last settled session.
+                    var settledBars = (result.History ?? candles)
+                        .Where(c => !c.IsLive)
+                        .TakeLast(candles.Count)
+                        .ToList();
+                    if (settledBars.Count > 0)
+                        atLastClose = TechnicalAnalyzer.Analyze(
+                            result.Symbol, settledBars, technical,
+                            result.Quote?.High52Week, result.Quote?.Low52Week);
+                }
 
                 // Edition overlays: projections, predicted points, a next target, a confidence band.
                 // Always present and always the same shape, so the client has one code path; empty
@@ -214,6 +246,9 @@ public sealed partial class TradingCoreEndpoints
                         stop = snapshot.SuggestedStop,
                         target = snapshot.SuggestedTarget,
                         rewardRisk = snapshot.RewardRiskRatio,
+                        // The stop rule, so the readout can name it: the stop sits this many ATRs under
+                        // the entry level (TechnicalAnalyzer).
+                        stopAtrMultiple = technical.StopAtrMultiple,
                         // Confirmation of THIS plan's entry level. Deliberately not
                         // weekly.entryLevelConfirmed: that one is computed against the full archived
                         // history, whose nearest support can differ from the level shown for the
@@ -265,6 +300,26 @@ public sealed partial class TradingCoreEndpoints
                         nearestSupport = result.Multi.Weekly?.NearestSupport,
                         nearestResistance = result.Multi.Weekly?.NearestResistance,
                         notes = result.Multi.Notes
+                    },
+
+                    // Present only while today's daily candle is forming; null otherwise.
+                    liveVolume = liveVolume is null ? null : new
+                    {
+                        soFar = liveVolume.SoFar,
+                        settledAverage = liveVolume.SettledAverage,
+                        sessionProgress = liveVolume.SessionProgress,
+                        projected = liveVolume.Projected,
+                        ratio = liveVolume.Ratio,
+                        state = liveVolume.State.ToString()
+                    },
+                    atLastClose = atLastClose is null ? null : new
+                    {
+                        asOf = atLastClose.AsOf.ToString("yyyy-MM-dd"),
+                        close = atLastClose.Close,
+                        zone = atLastClose.Zone.ToString(),
+                        trend = atLastClose.Trend,
+                        // The RSI line's own value at that bar, as snapshot.rsi14 takes the line's last.
+                        rsi14 = rsi14.Length > 1 ? rsi14[^2] : atLastClose.Rsi14
                     },
 
                     retrievedAtUtc = result.RetrievedAtUtc,

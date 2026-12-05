@@ -44,6 +44,32 @@ public sealed class TechnicalAnalyzerTests
     };
 
     [TestMethod]
+    public void Analyze_FormingBar_DoesNotQuoteAPartDayVolumeRatio()
+    {
+        var bars = RangeBoundSeries();
+        bars.Add(Bar(bars.Count, 104m, volume: 25_000, isLive: true));
+
+        var snapshot = TechnicalAnalyzer.Analyze("TEST", bars, Options);
+
+        var volumeReason = snapshot.Reasons.Single(r => r.StartsWith("Volume"));
+        StringAssert.StartsWith(volumeReason, "Volume so far 25,000: this session is still trading");
+        Assert.IsFalse(volumeReason.Contains('×'),
+            "A part day divided by whole days is not a ratio to quote; a busy morning would read as a dead day.");
+        Assert.IsNotNull(snapshot.VolumeRatio, "The ratio itself is kept for the readers calibrated against it.");
+    }
+
+    [TestMethod]
+    public void Analyze_SettledBar_QuotesTheVolumeRatio()
+    {
+        var bars = RangeBoundSeries();
+        bars.Add(Bar(bars.Count, 104m, volume: 150_000));
+
+        var snapshot = TechnicalAnalyzer.Analyze("TEST", bars, Options);
+
+        StringAssert.Contains(snapshot.Reasons.Single(r => r.StartsWith("Volume")), "× the 30-day average");
+    }
+
+    [TestMethod]
     public void Analyze_PriceReturningToRangeLow_IsBuyAtSupport()
     {
         var bars = RangeBoundSeries();
