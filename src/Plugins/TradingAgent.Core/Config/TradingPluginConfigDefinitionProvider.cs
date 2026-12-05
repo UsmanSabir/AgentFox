@@ -89,8 +89,8 @@ public sealed class TradingPluginConfigDefinitionProvider : IPluginConfigDefinit
                     Key = ProtectionFeatures.SettingKey,
                     Label = "Protection features (preview)",
                     Description = "Shows the protection panels, coverage badges and banner, and turns on their alerts and " +
-                                  "proposals: coverage, exit rules, stop advice, pre-event, corporate actions, portfolio " +
-                                  "review and the daily loss limit. Off by default while it is evaluated. The order " +
+                                  "proposals: coverage, exit rules, stop advice, pre-event, corporate actions and the " +
+                                  "daily loss limit. Off by default while it is evaluated. The order " +
                                   "safety fixes run either way.",
                     Type = "boolean",
                     DefaultValue = options.ProtectionFeaturesEnabled

@@ -8,10 +8,11 @@ namespace TradingAgent.Config;
 /// real users need it or it is noise). Off by default.
 ///
 /// <para>
-/// <b>Off</b> hides the protection UI (banner, coverage chip, Stops and Plan under holdings, the health / portfolio
-/// review / decision-log panels, the trading-mode card) and silences every new alert and proposal: coverage alerts,
-/// exit rules, stop advice, pre-event trims, corporate-action proposals, the portfolio review alert and the daily loss
-/// guard. <b>Not</b> switched by it, and always on: the order-pipeline safety fixes — the EntriesOff / FullStop split,
+/// <b>Off</b> hides the protection UI (banner, coverage chip, Stops and Plan under holdings, the health and
+/// decision-log panels, the trading-mode card) and silences every new alert and proposal: coverage alerts, exit rules,
+/// stop advice, pre-event trims, corporate-action proposals and the daily loss guard. The portfolio review, its panel
+/// and its daily alert are NOT behind it since 2026-12-05 (owner): it is allocation, not protection.
+/// <b>Not</b> switched by it, and always on: the order-pipeline safety fixes — the EntriesOff / FullStop split,
 /// sells exempt from the order-value cap, protective stops working in ApprovalRequired, up-only stops, and live
 /// coverage and halt handling (each behind its own Off / Shadow / On rollout).
 /// </para>
