@@ -110,7 +110,7 @@ export interface CloseNoteInput {
 }
 
 /** The words before a trend label's bracket: "pulling back (price < SMA20, …)" → "pulling back". */
-const trendWords = (trend: string) => trend.split(' (')[0];
+export const trendWords = (trend: string) => trend.split(' (')[0];
 
 /**
  * A note for each tile whose MEANING today's forming candle has changed since the last close, and
@@ -144,4 +144,87 @@ export function closeNotes(i: CloseNoteInput): { rsi?: string; zone?: string; tr
 export function planDrifted(planPrice: number, livePrice: number | null, atr: number | null): boolean {
   if (livePrice == null || atr == null || !(atr > 0)) return false;
   return Math.abs(livePrice - planPrice) >= PLAN_DRIFT_ATR * atr;
+}
+
+// ── Context for the decision: what the tiles' labels are made of ───────────────
+
+const round = (n: number, places: number) => Math.round(n * 10 ** places) / 10 ** places;
+
+/** A signed percentage, with a real minus sign: "+1.6%", "−4.2%", "0%". */
+export function signedPercent(n: number, places = 1): string {
+  const r = round(n, places);
+  if (r === 0) return '0%';
+  return `${r > 0 ? '+' : '−'}${Math.abs(r).toFixed(places)}%`;
+}
+
+/** How far price is from a moving average, as a percentage of the average. Null without one. */
+export function gapToAverage(price: number, average: number | null): number | null {
+  return average != null && average > 0 ? round((price - average) / average * 100, 1) : null;
+}
+
+export interface PriceChange { label: string; percent: number | null }
+
+/** Change over the last 1, 5 and 20 sessions. */
+export const CHANGE_LOOKBACKS = [1, 5, 20] as const;
+
+/**
+ * Daily change over 1, 5 and 20 sessions, measured from the latest close. While today's candle is
+ * forming its close is replaced by the live price, so the 1D figure agrees with the header. A
+ * lookback the history cannot reach is null rather than measured from a shorter base.
+ */
+export function priceChanges(
+  candles: readonly { close: number; isLive: boolean }[],
+  livePrice: number | null
+): PriceChange[] {
+  const n = candles.length;
+  const last = candles[n - 1];
+  const current = last?.isLive && livePrice != null ? livePrice : last?.close;
+  return CHANGE_LOOKBACKS.map(k => {
+    const base = n - 1 - k >= 0 ? candles[n - 1 - k].close : null;
+    return {
+      label: `${k}D`,
+      percent: current != null && base != null && base > 0 ? round((current - base) / base * 100, 1) : null
+    };
+  });
+}
+
+export interface PlanView {
+  entry: number | null;
+  stop: number | null;
+  target: number | null;
+  rewardRisk: number | null;
+  stopAtrMultiple?: number;
+}
+
+export interface PlanContext {
+  /** "1 ATR below entry", or null when the plan has no stop or the server did not say. */
+  stopRule: string | null;
+  /** Reward under twice the risk: the trade pays less than 2:1 if it reaches the target. */
+  rewardLow: boolean;
+  /** The price the trade would need for 2:1. Only when reward is low, so always past the target. */
+  twoToOne: number | null;
+}
+
+/** Below this the R:R is shown in amber: the common floor for a trade worth taking. */
+export const MIN_REWARD_RISK = 2;
+
+/** What the plan's numbers are made of: the stop rule, and what 2:1 would take when it falls short. */
+export function planContext(plan: PlanView): PlanContext {
+  const { entry, stop, rewardRisk } = plan;
+  const k = plan.stopAtrMultiple;
+  const stopRule = stop != null && k != null && k > 0 ? `${round(k, 2)} ATR below entry` : null;
+  const rewardLow = rewardRisk != null && rewardRisk < MIN_REWARD_RISK;
+  const twoToOne = rewardLow && entry != null && stop != null && entry > stop
+    ? round(entry + MIN_REWARD_RISK * (entry - stop), 2)
+    : null;
+  return { stopRule, rewardLow, twoToOne };
+}
+
+/**
+ * A drop of `percent` from `price`, in daily ATRs. Under one ATR the stock moves that much on an
+ * ordinary day, so a trailing sell that close is likely to be hit by noise.
+ */
+export function dropInAtr(percent: number, price: number, atr: number | null): number | null {
+  if (atr == null || !(atr > 0) || !(price > 0)) return null;
+  return round(price * percent / 100 / atr, 1);
 }

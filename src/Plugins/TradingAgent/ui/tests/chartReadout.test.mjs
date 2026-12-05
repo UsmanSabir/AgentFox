@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { closeNotes, freshness, planDrifted, volumeTile, weekdayOf } from '../src/chartReadout.ts';
+import {
+  closeNotes, dropInAtr, freshness, gapToAverage, planContext, planDrifted, priceChanges, signedPercent,
+  trendWords, volumeTile, weekdayOf
+} from '../src/chartReadout.ts';
 
 const NOW = Date.parse('2026-12-07T06:02:00Z');
 const live = { usesLiveBar: true, interval: '1D', marketOpen: true, asOf: '2026-12-07', nowMs: NOW };
@@ -106,4 +109,67 @@ test('the plan is out of date once the live price is a quarter ATR from its pric
 
 test('a session date names its weekday without a time-zone shift', () => {
   assert.equal(weekdayOf('2026-12-04'), 'Friday');
+});
+
+// ── Context for the decision ────────────────────────────────────────────────
+
+test('signed percentages use a real minus sign and no sign for zero', () => {
+  assert.equal(signedPercent(1.6), '+1.6%');
+  assert.equal(signedPercent(-4.24), '−4.2%');
+  assert.equal(signedPercent(0.01), '0%');
+});
+
+test('trend words drop the bracketed SMA relation, which the tile shows as numbers', () => {
+  assert.equal(trendWords('uptrend (price > SMA20 > SMA50)'), 'uptrend');
+  assert.equal(trendWords('above SMA20'), 'above SMA20');
+});
+
+test('distance from an average is measured against the average', () => {
+  assert.equal(gapToAverage(102, 100), 2);
+  assert.equal(gapToAverage(98, 100), -2);
+  assert.equal(gapToAverage(100, null), null);
+});
+
+const closes = (n, isLiveLast) => Array.from({ length: n }, (_, i) => ({
+  close: 100 + i, isLive: isLiveLast && i === n - 1
+}));
+
+test('changes over 1, 5 and 20 sessions run from the live price while today forms', () => {
+  const c = priceChanges(closes(21, true), 121);
+  assert.deepEqual(c.map(x => x.label), ['1D', '5D', '20D']);
+  assert.deepEqual(c.map(x => x.percent), [1.7, 5.2, 21]);
+});
+
+test('a settled last candle is measured as it closed, whatever the quote says', () => {
+  assert.equal(priceChanges(closes(21, false), 999)[0].percent, 0.8);
+});
+
+test('a lookback the history cannot reach is unknown, not shortened', () => {
+  const c = priceChanges(closes(10, false), null);
+  assert.equal(c[1].percent, 4.8);
+  assert.equal(c[2].percent, null);
+});
+
+test('the plan names its stop rule', () => {
+  const ctx = planContext({ entry: 200, stop: 196, target: 210, rewardRisk: 2.5, stopAtrMultiple: 1 });
+  assert.equal(ctx.stopRule, '1 ATR below entry');
+  assert.equal(ctx.rewardLow, false);
+  assert.equal(ctx.twoToOne, null);
+});
+
+test('under 2:1 the plan says what 2:1 would need', () => {
+  const ctx = planContext({ entry: 200, stop: 196, target: 206, rewardRisk: 1.5, stopAtrMultiple: 1 });
+  assert.equal(ctx.rewardLow, true);
+  assert.equal(ctx.twoToOne, 208);
+});
+
+test('no stop rule without a stop, or from a server that does not send one', () => {
+  assert.equal(planContext({ entry: 200, stop: null, target: 206, rewardRisk: null, stopAtrMultiple: 1 }).stopRule, null);
+  assert.equal(planContext({ entry: 200, stop: 196, target: 206, rewardRisk: 1.5 }).stopRule, null);
+});
+
+test('a drop is sized in daily ATRs', () => {
+  assert.equal(dropInAtr(2, 220, 4.4), 1);
+  assert.equal(dropInAtr(2, 200, 5), 0.8);
+  assert.equal(dropInAtr(2, 200, null), null);
 });
