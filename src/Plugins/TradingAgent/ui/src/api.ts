@@ -11,6 +11,8 @@
  */
 
 import { percentLevel } from './percentLevel';
+import { recordAccountReading } from './accountReading';
+import { announceWaitingOrdersChanged } from './accountSignal';
 
 const BASE = '/api';
 const KEY_STORAGE = 'agentfox.managementApiKey';
@@ -1338,7 +1340,9 @@ export const trading = {
     cancel: (id: string) => del<PriceAlert>('/trading/price-alerts/' + id)
   },
   status:         ()            => get<TradingStatus>('/trading/status'),
-  account:        ()            => get<BrokerAccountSnapshot>('/trading/account', 60_000),
+  // Every answer also becomes the page's last reading (accountReading.ts), so a sibling can reuse it rather than ask again.
+  account:        ()            => get<BrokerAccountSnapshot>('/trading/account', 60_000)
+    .then(snapshot => { recordAccountReading(snapshot); return snapshot; }),
   orderIntents:   ()            => get<OrderIntentRegistryResponse>('/trading/order-intents'),
   placeOrder:     (request: DashboardOrderRequest) =>
     post<DashboardOrderResult>('/trading/orders', request, 60_000),
@@ -1350,7 +1354,8 @@ export const trading = {
       get<PersistentOrdersResponse>(`/trading/persistent-orders?all=${all}`),
     cancel: (intentId: string) =>
       del<{ intentId: string; completed: boolean; state: string; message: string }>(
-        `/trading/persistent-orders/${encodeURIComponent(intentId)}`),
+        `/trading/persistent-orders/${encodeURIComponent(intentId)}`)
+        .then(result => { announceWaitingOrdersChanged('keep-working order stopped'); return result; }),
     retry: (intentId: string) =>
       post<{ intentId: string; placed: boolean; state: string; message: string; executionId: string | null }>(
         `/trading/persistent-orders/${encodeURIComponent(intentId)}/retry`, undefined, 60_000),
@@ -1557,11 +1562,13 @@ export const trading = {
           takeProfitArmedId: string | null;
           note: string;
         } | null;
-      }>('/trading/armed-orders', request),
+      }>('/trading/armed-orders', request)
+        .then(result => { announceWaitingOrdersChanged('waiting order armed'); return result; }),
 
     disarm: (armedId: string) =>
       del<{ armedId: string; state: string }>(
         `/trading/armed-orders/${encodeURIComponent(armedId)}`)
+        .then(result => { announceWaitingOrdersChanged('waiting order disarmed'); return result; })
   },
 
   stops: {
