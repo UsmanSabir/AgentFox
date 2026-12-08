@@ -691,10 +691,12 @@ public sealed class AhlAnalyticsClient : IDisposable
     /// <summary>
     /// Daily candles with a requested depth. Cached shorter responses become eligible for a retry
     /// after 15 minutes (or the configured TTL, if shorter), not the default 12 hours.
-    /// The depth is not a promise that pre-listing history exists.
+    /// The depth is not a promise that pre-listing history exists. A cached series ending before
+    /// <paramref name="expectedThrough"/> (the last completed session) is retried on the same short bound,
+    /// because the portal publishes a session's bar the next morning.
     /// </summary>
     public async Task<IReadOnlyList<AhlCandle>> GetDailyCandlesAsync(
-        string symbol, int minimumCandles, CancellationToken ct = default)
+        string symbol, int minimumCandles, CancellationToken ct = default, DateOnly? expectedThrough = null)
     {
         var normalized = symbol.Trim().ToUpperInvariant();
         var ttl = TimeSpan.FromMinutes(Math.Max(1, Config.DailyCandleCacheMinutes));
@@ -710,7 +712,7 @@ public sealed class AhlAnalyticsClient : IDisposable
             var response = await GetJsonAsync<AhlCandleResponse>(
                 $"api/v3/market?path=/daily/{Uri.EscapeDataString(normalized)}", token);
             return Reverse(response?.Data);
-        }, ct, minimumCandles);
+        }, ct, minimumCandles, expectedThrough);
     }
 
     /// <summary>

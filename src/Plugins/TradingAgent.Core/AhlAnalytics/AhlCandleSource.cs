@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using Microsoft.Extensions.Logging;
+using TradingAgent.Market;
 using TradingAgent.Research;
 
 namespace TradingAgent.AhlAnalytics;
@@ -27,7 +28,9 @@ namespace TradingAgent.AhlAnalytics;
 /// </para>
 /// <list type="bullet">
 /// <item>An AHL series is never CONCATENATED with archived PSX bars. A series is wholly one source or
-/// wholly the other, or the join sits at an arbitrary date with a scale change across it.</item>
+/// wholly the other, or the join sits at an arbitrary date with a scale change across it. The one
+/// exception is sessions after its last bar that the portal has not published yet, where both are raw
+/// (<c>CandleHistoryProvider.CatchUpFromArchiveAsync</c>).</item>
 /// <item>AHL bars are never written into the <c>daily_bars</c> archive, which holds raw exchange data
 /// and is what reconciliation reads.</item>
 /// </list>
@@ -42,15 +45,30 @@ public sealed class AhlCandleSource
     private readonly AhlAnalyticsClient _client;
     private readonly ILogger<AhlCandleSource> _logger;
     private readonly TimeProvider _clock;
+    private readonly IMarketCalendar? _calendar;
 
     public AhlCandleSource(
         AhlAnalyticsClient client,
         ILogger<AhlCandleSource> logger,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        IMarketCalendar? calendar = null)
     {
         _client = client;
         _logger = logger;
         _clock = clock ?? TimeProvider.System;
+        _calendar = calendar;
+    }
+
+    /// <summary>
+    /// The last trading session BEFORE <paramref name="today"/>, by the calendar, or null when none is found
+    /// within three weeks. Today's own bar is not expected: the portal serves it while it forms and drops it
+    /// after the close until it publishes the settled one the next morning (measured 2026-12-08).
+    /// </summary>
+    public static DateOnly? LastSessionBefore(IMarketCalendar calendar, DateOnly today)
+    {
+        for (var d = today.AddDays(-1); d >= today.AddDays(-21); d = d.AddDays(-1))
+            if (calendar.IsTradingDay(d)) return d;
+        return null;
     }
 
     /// <summary>Configured on, per <c>Plugins:AhlAnalytics:Enabled</c>.</summary>
@@ -84,10 +102,12 @@ public sealed class AhlCandleSource
         {
             // Already oldest-first: the client reverses the portal's newest-first ordering once, at
             // its own boundary.
-            var bars = await _client.GetDailyCandlesAsync(symbol, minimumCandles: sessions, ct: ct);
+            var currentPktSession = PktSessionDate(_clock.GetUtcNow());
+            var expectedThrough = _calendar is null ? null : LastSessionBefore(_calendar, currentPktSession);
+            var bars = await _client.GetDailyCandlesAsync(
+                symbol, minimumCandles: sessions, ct: ct, expectedThrough: expectedThrough);
             if (bars.Count == 0) return [];
 
-            var currentPktSession = PktSessionDate(_clock.GetUtcNow());
             var mapped = new List<PsxCandle>(Math.Min(bars.Count, sessions));
             foreach (var bar in bars)
             {
