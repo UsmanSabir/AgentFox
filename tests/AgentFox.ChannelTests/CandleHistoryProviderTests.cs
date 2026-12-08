@@ -46,4 +46,51 @@ public sealed class CandleHistoryProviderTests
         Assert.AreEqual(expected, CandleHistoryProvider.ShouldTopUpArchiveFromPortal(
             archivedBars, requestedSessions, allowPortalFallback));
     }
+
+    // MEASURED 2026-12-08: on Tuesday the broker's series still ended on Friday while the archive held Monday.
+    private static readonly DateOnly Thu = new(2026, 12, 3), Fri = new(2026, 12, 4),
+        Mon = new(2026, 12, 7), Tue = new(2026, 12, 8);
+
+    [TestMethod]
+    public void A_broker_series_behind_the_archive_gets_the_missing_session_before_the_live_bar()
+    {
+        var broker = new[] { Bar(Thu, 216.2m), Bar(Fri, 218.59m), Bar(Tue, 212m, live: true) };
+        var archived = new[] { Bar(Fri, 218.59m), Bar(Mon, 210.23m) };
+
+        var merged = CandleHistoryProvider.AppendNewerSettled(broker, archived, through: Mon);
+
+        CollectionAssert.AreEqual(new[] { Thu, Fri, Mon, Tue }, merged.Select(b => b.Date).ToArray());
+        Assert.AreEqual(210.23m, merged[2].Close, "The appended session is the archive's own bar.");
+        Assert.IsTrue(merged[^1].IsLive, "The forming bar stays last.");
+    }
+
+    [TestMethod]
+    public void Nothing_from_the_archive_replaces_or_precedes_a_broker_bar()
+    {
+        var broker = new[] { Bar(Thu, 216.2m), Bar(Fri, 218.59m) };
+        // A different Friday close (another scale) and an older session must both be ignored.
+        var archived = new[] { Bar(Thu, 1m), Bar(Fri, 2m), Bar(Mon, 210.23m) };
+
+        var merged = CandleHistoryProvider.AppendNewerSettled(broker, archived, through: Mon);
+
+        CollectionAssert.AreEqual(new[] { 216.2m, 218.59m, 210.23m }, merged.Select(b => b.Close).ToArray());
+    }
+
+    [TestMethod]
+    public void A_current_broker_series_and_a_session_past_the_bound_are_left_alone()
+    {
+        var current = new[] { Bar(Fri, 218.59m), Bar(Mon, 210.23m) };
+        Assert.AreSame(current, CandleHistoryProvider.AppendNewerSettled(current, [Bar(Mon, 210.23m)], through: Mon));
+
+        var behind = new[] { Bar(Thu, 216.2m), Bar(Fri, 218.59m) };
+        var merged = CandleHistoryProvider.AppendNewerSettled(
+            behind, [Bar(Mon, 210.23m), Bar(Tue, 212m)], through: Mon);
+        CollectionAssert.AreEqual(new[] { Thu, Fri, Mon }, merged.Select(b => b.Date).ToArray(),
+            "Today's bar is never taken from the archive as settled; only up to the last completed session.");
+    }
+
+    private static PsxCandle Bar(DateOnly date, decimal close, bool live = false) => new()
+    {
+        Symbol = "PPL", Date = date, Open = close, High = close, Low = close, Close = close, Volume = 1, IsLive = live
+    };
 }
