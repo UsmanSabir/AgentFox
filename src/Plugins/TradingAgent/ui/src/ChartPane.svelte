@@ -22,7 +22,7 @@
   import { averageKind, averagesView } from './chartAverages';
   import {
     closeNotes, dropInAtr, freshness, gapToAverage, planContext, planDrifted, priceChanges, signedPercent,
-    trendRelation, trendWords, volumeTile
+    candleVolumeTile, trendRelation, trendWords, volumeHelp, volumeTile
   } from './chartReadout';
   import {
     trading, CHART_INTERVALS,
@@ -1062,6 +1062,10 @@
     nowMs, asOf: data.snapshot.asOf, liveVolumeState: data.liveVolume?.state ?? null
   }) : null);
   let liveVolumeTile = $derived(data?.liveVolume ? volumeTile(data.liveVolume) : null);
+  let volumeTitle = $derived(data ? volumeHelp({
+    interval: data.interval, lastIsLive: data.candles.at(-1)?.isLive ?? false,
+    live: data.liveVolume ?? null, averageVolume: data.snapshot.averageVolume
+  }) : undefined);
   let notes = $derived(data && data.usesLiveBar ? closeNotes({
     thresholds: data.thresholds, rsi: data.snapshot.rsi14, zone: data.snapshot.zone,
     trend: data.snapshot.trend, atLastClose: data.atLastClose
@@ -1477,9 +1481,9 @@
             </div>
           {/if}
           {#if liveVolumeTile}
-            <div><span>Volume</span><b>{liveVolumeTile.main}</b>{#if liveVolumeTile.sub}<small>{liveVolumeTile.sub}</small>{/if}</div>
+            <div title={volumeTitle}><span>Volume</span><b>{liveVolumeTile.main}</b>{#if liveVolumeTile.sub}<small>{liveVolumeTile.sub}</small>{/if}</div>
           {:else}
-            <div><span>Volume</span><b>{data.snapshot.volume.toLocaleString()}{#if data.snapshot.volumeRatio}{` · ${data.snapshot.volumeRatio}×`}{/if}</b></div>
+            <div title={volumeTitle}><span>Volume</span><b>{candleVolumeTile(data.snapshot.volume, data.snapshot.volumeRatio, data.candles.at(-1)?.isLive ?? false)}</b></div>
           {/if}
           <div>
             <span>Weekly</span>

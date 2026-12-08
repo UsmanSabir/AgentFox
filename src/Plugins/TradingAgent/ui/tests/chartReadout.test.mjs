@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  closeNotes, dropInAtr, freshness, gapToAverage, planContext, planDrifted, priceChanges, signedPercent,
-  trendRelation, trendWords, volumeTile, weekdayOf
+  candleVolumeTile, closeNotes, dropInAtr, freshness, gapToAverage, planContext, planDrifted, priceChanges, signedPercent,
+  trendRelation, trendWords, volumeHelp, volumeTile, weekdayOf
 } from '../src/chartReadout.ts';
 
 const NOW = Date.parse('2026-12-07T06:02:00Z');
@@ -180,4 +180,32 @@ test('a drop is sized in daily ATRs', () => {
   assert.equal(dropInAtr(2, 220, 4.4), 1);
   assert.equal(dropInAtr(2, 200, 5), 0.8);
   assert.equal(dropInAtr(2, 200, null), null);
+});
+
+// ── Volume tooltip ──────────────────────────────────────────────────────────
+
+test('an intraday tile names the candle, its average, and that a forming one is partial', () => {
+  const text = volumeHelp({ interval: '60m', lastIsLive: true, live: null, averageVolume: 129000 });
+  assert.match(text, /latest hour candle/);
+  assert.match(text, /last 30 hour candles \(129K shares\)/);
+  assert.match(text, /still trading/);
+  assert.match(text, /so far/);
+  assert.doesNotMatch(volumeHelp({ interval: '60m', lastIsLive: false, live: null, averageVolume: 129000 }), /still trading/);
+});
+
+test('a forming daily bar is explained as paced against whole sessions', () => {
+  const text = volumeHelp({ interval: '1D', lastIsLive: true, live: { settledAverage: 2_500_000, state: 'OnPace' }, averageVolume: 2_400_000 });
+  assert.match(text, /today so far/);
+  assert.match(text, /30 whole sessions \(2\.5M shares\)/);
+  assert.match(volumeHelp({ interval: '1D', lastIsLive: true, live: { settledAverage: null, state: 'TooEarly' }, averageVolume: null }), /too early/);
+});
+
+test('a settled daily bar reads as the last session against 30 sessions', () => {
+  assert.match(volumeHelp({ interval: '1D', lastIsLive: false, live: null, averageVolume: 1000 }), /^Shares traded in the last session/);
+});
+
+test('a candle still trading shows its volume so far and no multiple', () => {
+  assert.equal(candleVolumeTile(2580, 0.02, true), '2,580 so far');
+  assert.equal(candleVolumeTile(2580, 0.8, false), '2,580 · 0.8×');
+  assert.equal(candleVolumeTile(2580, null, false), '2,580');
 });

@@ -81,7 +81,18 @@
         const url = String(input);
         if (url.includes('/trading/watchlist')) return Response.json(watchlist);
         if (url.includes('/trading/candle-archive')) return Response.json({});
-        if (url.includes('/trading/candles')) return Response.json(chart);
+        if (url.includes('/trading/candles')) {
+          // An intraday interval answers as one: hourly bars and a candle a few minutes into trading, so the Volume
+          // tile shows its "so far" reading. 1D carries today's paced reading.
+          const interval = new URL(url, location.href).searchParams.get('interval') ?? '1D';
+          if (interval === '1D') return Response.json({ ...chart,
+            liveVolume: { soFar: last.volume, settledAverage: 310000, sessionProgress: 0.6, projected: 668000, ratio: 2.15, state: 'OnPace' } });
+          const step = { '60m': 3600, '30m': 1800, '15m': 900, '5m': 300 }[interval] ?? 3600;
+          const bars = candles.map((c, index) => ({ ...c, time: now - (79 - index) * step,
+            volume: index === 79 ? 2580 : 90000 + (index % 7) * 12000 }));
+          return Response.json({ ...chart, interval, candles: bars,
+            snapshot: { ...chart.snapshot, volume: 2580, averageVolume: 129000, volumeRatio: 0.02 } });
+        }
         return new Response('Not found', { status: 404 });
       };
 
