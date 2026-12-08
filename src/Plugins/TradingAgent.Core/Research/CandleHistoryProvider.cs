@@ -111,7 +111,9 @@ public sealed class CandleHistoryProvider
                 // barely covers does not end up with a shorter series than PSX would have given.
                 if (bars.Count >= Math.Min(sessions, MinimumArchivedBarsBeforePortalFallbackStops))
                 {
-                    fromAhl[symbol] = bars;
+                    fromAhl[symbol] = allowed.Contains(symbol)
+                        ? await CatchUpFromArchiveAsync(symbol, bars, ct)
+                        : bars;
                     sources[symbol] = CandleSource.AhlAnalytics;
                 }
             }
@@ -203,7 +205,9 @@ public sealed class CandleHistoryProvider
             {
                 // Used WHOLE and never combined with archived PSX bars. The two are on different price
                 // scales either side of any corporate action, so a merged series would carry a
-                // silent scale change at whatever date the join happened to fall on.
+                // silent scale change at whatever date the join happened to fall on. The one
+                // exception is AFTER its last bar: sessions the broker has not published yet
+                // (CatchUpFromArchiveAsync), where both are raw.
                 bars.AddRange(ahlBars);
             }
             else
@@ -255,6 +259,76 @@ public sealed class CandleHistoryProvider
             RetrievedAtUtc = DateTime.UtcNow,
             Warnings       = warnings
         };
+    }
+
+    /// <summary>
+    /// The broker's series with the archive's settled sessions that it has not published yet appended after its
+    /// last settled bar, up to the last completed session. Unchanged when it is already current.
+    ///
+    /// <para>
+    /// MEASURED 2026-12-08: the portal publishes a session's daily bar the next morning, later than an agent
+    /// starting at 08:45 first reads it, while the archive already holds that session from the PSX pass. Without
+    /// this, Monday was missing from every chart on Tuesday: a gap beside the live bar while the market was open,
+    /// and "Settled · Friday close" after it.
+    /// </para>
+    ///
+    /// <para>
+    /// Only bars AFTER the broker's last one are taken, never spliced into its history, so this is not the scale
+    /// break the "used whole" rule exists to prevent: the broker's newest bars are raw as traded (adjustment only
+    /// reaches bars before an action), and so are the archive's. It is the same reasoning that makes appending
+    /// today's forming bar safe.
+    /// </para>
+    /// </summary>
+    private async Task<IReadOnlyList<PsxCandle>> CatchUpFromArchiveAsync(
+        string symbol, IReadOnlyList<PsxCandle> broker, CancellationToken ct)
+    {
+        var today = DateOnly.FromDateTime(_calendar.GetStatus().PktNow);
+        if (AhlCandleSource.LastSessionBefore(_calendar, today) is not { } expected) return broker;
+
+        var settled = broker.Where(b => !b.IsLive).ToList();
+        var lastSettled = settled.Count > 0 ? settled[^1].Date : (DateOnly?)null;
+        var daysBehind = DaysBehind(lastSettled, expected);
+        if (daysBehind <= 0) return broker;
+
+        IReadOnlyList<PsxCandle> archived;
+        try
+        {
+            // Calendar days bound the sessions missed from above; the archive returns its newest bars.
+            archived = await _repository.GetDailyBarsAsync(symbol, daysBehind + 5, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[CandleHistory] Archive read failed for {Symbol}; its broker series stays as served.", symbol);
+            return broker;
+        }
+
+        return AppendNewerSettled(broker, archived, expected);
+    }
+
+    /// <summary>How many calendar days the broker's last settled bar is behind the expected session; 0 when current.</summary>
+    private static int DaysBehind(DateOnly? lastSettled, DateOnly expected) =>
+        lastSettled is { } last ? Math.Max(0, expected.DayNumber - last.DayNumber) : 0;
+
+    /// <summary>
+    /// <paramref name="broker"/> with every settled <paramref name="archived"/> bar dated after its last settled bar
+    /// and no later than <paramref name="through"/> inserted after it, ahead of any live bar. Pure.
+    /// </summary>
+    internal static IReadOnlyList<PsxCandle> AppendNewerSettled(
+        IReadOnlyList<PsxCandle> broker, IReadOnlyList<PsxCandle> archived, DateOnly through)
+    {
+        var settled = broker.Where(b => !b.IsLive).ToList();
+        if (settled.Count == 0) return broker;
+        var last = settled[^1].Date;
+
+        var extra = archived
+            .Where(b => !b.IsLive && !b.IsIntraday && b.Date > last && b.Date <= through)
+            .GroupBy(b => b.Date)
+            .Select(g => g.First())
+            .OrderBy(b => b.Date)
+            .ToList();
+        if (extra.Count == 0) return broker;
+
+        return [.. settled, .. extra, .. broker.Where(b => b.IsLive && b.Date > extra[^1].Date)];
     }
 
     /// <summary>
