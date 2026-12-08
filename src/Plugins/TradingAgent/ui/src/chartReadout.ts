@@ -101,6 +101,51 @@ export function volumeTile(v: LiveVolumeView): { main: string; sub: string | nul
   }
 }
 
+/**
+ * The volume tile when there is no paced daily reading: the last candle's volume and its multiple of the 30-candle
+ * average. A candle still trading shows "so far" and no multiple, since a part candle against whole ones only looks quiet.
+ */
+export function candleVolumeTile(volume: number, ratio: number | null, lastIsLive: boolean): string {
+  if (lastIsLive) return `${volume.toLocaleString('en')} so far`;
+  return ratio ? `${volume.toLocaleString('en')} · ${ratio}×` : volume.toLocaleString('en');
+}
+
+export interface VolumeHelpInput {
+  interval: string;
+  /** Whether the last candle is still trading. */
+  lastIsLive: boolean;
+  /** The forming daily bar's paced reading, when there is one. */
+  live: { settledAverage: number | null; state: string } | null;
+  /** The snapshot's 30-bar average of the last candle's kind. */
+  averageVolume: number | null;
+}
+
+const CANDLE_WORDS: Record<string, string> = { '60m': 'hour', '30m': '30-minute', '15m': '15-minute', '5m': '5-minute' };
+
+/**
+ * The Volume tile's tooltip: what its two figures are. On an intraday chart the tile reads the LATEST candle, so a
+ * candle a minute old shows a tiny multiple that means nothing yet; the tooltip says so.
+ */
+export function volumeHelp(i: VolumeHelpInput): string {
+  const avg = (n: number | null) => n != null ? ` (${compact(n)} shares)` : '';
+  const scale = '1× is a normal amount; above 1 is busier, below 1 quieter.';
+  if (i.live) {
+    const base = `Shares traded today so far. The day is projected from the share of trading time gone and compared with the `
+      + `average of the last 30 whole sessions${avg(i.live.settledAverage)}. ${scale}`;
+    if (i.live.state === 'TooEarly') return `${base} It is too early in the session to project.`;
+    if (i.live.state === 'DayComplete') return `Shares traded today, and that as a multiple of the average of the last 30 whole sessions${avg(i.live.settledAverage)}. ${scale}`;
+    return base;
+  }
+  const candle = CANDLE_WORDS[i.interval];
+  if (!candle)
+    return `Shares traded in the last session, and that as a multiple of the average of the last 30 sessions${avg(i.averageVolume)}. ${scale}`;
+  const base = `Shares traded in the latest ${candle} candle, and that as a multiple of the average of the last 30 ${candle} `
+    + `candles${avg(i.averageVolume)}. ${scale}`;
+  return i.lastIsLive
+    ? `${base} This candle is still trading, so the tile shows what it has traded so far; the multiple appears once it closes.`
+    : base;
+}
+
 export interface CloseNoteInput {
   thresholds: { rsiOversold: number; rsiOverbought: number };
   rsi: number | null;
@@ -111,6 +156,17 @@ export interface CloseNoteInput {
 
 /** The words before a trend label's bracket: "pulling back (price < SMA20, …)" → "pulling back". */
 export const trendWords = (trend: string) => trend.split(' (')[0];
+
+/**
+ * The bracket of a trend label as one chain, so the order of price and the two averages reads at a
+ * glance: "pulling back (price < SMA20, SMA20 > SMA50)" → "price < SMA20 > SMA50". A label with no
+ * bracket ("above SMA20") already says it in words, so it has none.
+ */
+export function trendRelation(trend: string): string | null {
+  const open = trend.indexOf(' (');
+  if (open < 0 || !trend.endsWith(')')) return null;
+  return trend.slice(open + 2, -1).replace(/, SMA20 /, ' ');
+}
 
 /**
  * A note for each tile whose MEANING today's forming candle has changed since the last close, and

@@ -571,6 +571,9 @@ export interface ChartCandle {
   isLive: boolean;
   sma20: number | null;
   sma50: number | null;
+  /** From the interval's whole series (rule orders' EMA); absent from a server that predates them. */
+  ema20?: number | null;
+  ema50?: number | null;
   rsi14: number | null;
 }
 
@@ -674,6 +677,10 @@ export interface ChartData {
     atrPercent: number | null;
     sma20: number | null;
     sma50: number | null;
+    ema20?: number | null;
+    ema50?: number | null;
+    /** The trend read from the EMAs by the SMA trend's rule: "pulling back (price < EMA20, EMA20 > EMA50)". */
+    emaTrend?: string | null;
     volume: number;
     averageVolume: number | null;
     volumeRatio: number | null;

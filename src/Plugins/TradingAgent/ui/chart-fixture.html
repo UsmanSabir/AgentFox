@@ -33,6 +33,8 @@
           isLive: index === 79,
           sma20: index < 19 ? null : 640 + trend,
           sma50: index < 49 ? null : 639 + trend * 0.8,
+          ema20: index < 19 ? null : 642 + trend * 1.1 + Math.sin(index / 6) * 2,
+          ema50: index < 49 ? null : 646 + trend * 0.6,
           rsi14: index < 13 ? null : 48 + Math.sin(index / 5) * 13
         };
       });
@@ -60,9 +62,10 @@
         plan: { entry: 648, stop: 640, target: 660, rewardRisk: 1.5, entryWeeklyConfirmed: true },
         snapshot: {
           close: last.close, asOf: new Date().toISOString(), dayChangePercent: -0.57,
-          zone: 'AtSupport', setup: 'pulling back', trend: 'price > SMA20 > SMA50',
+          zone: 'AtSupport', setup: 'pulling back', trend: 'pulling back (price < SMA20, SMA20 > SMA50)',
           rsi14: last.rsi14, atr14: 11.5, atrPercent: 1.74, sma20: last.sma20,
-          sma50: last.sma50, volume: last.volume, averageVolume: 310000, volumeRatio: 0.82,
+          sma50: last.sma50, ema20: Math.round(last.ema20 * 100) / 100, ema50: Math.round(last.ema50 * 100) / 100,
+          emaTrend: 'uptrend (price > EMA20 > EMA50)', volume: last.volume, averageVolume: 310000, volumeRatio: 0.82,
           rangeLow: 635, rangeHigh: 665, rangePosition: 0.55, nearestSupport: 642,
           percentAboveSupport: 1.1, nearestResistance: 658, percentBelowResistance: 1.2,
           reasons: ['Price is holding above weekly support.', 'Momentum remains neutral.']
@@ -78,7 +81,18 @@
         const url = String(input);
         if (url.includes('/trading/watchlist')) return Response.json(watchlist);
         if (url.includes('/trading/candle-archive')) return Response.json({});
-        if (url.includes('/trading/candles')) return Response.json(chart);
+        if (url.includes('/trading/candles')) {
+          // An intraday interval answers as one: hourly bars and a candle a few minutes into trading, so the Volume
+          // tile shows its "so far" reading. 1D carries today's paced reading.
+          const interval = new URL(url, location.href).searchParams.get('interval') ?? '1D';
+          if (interval === '1D') return Response.json({ ...chart,
+            liveVolume: { soFar: last.volume, settledAverage: 310000, sessionProgress: 0.6, projected: 668000, ratio: 2.15, state: 'OnPace' } });
+          const step = { '60m': 3600, '30m': 1800, '15m': 900, '5m': 300 }[interval] ?? 3600;
+          const bars = candles.map((c, index) => ({ ...c, time: now - (79 - index) * step,
+            volume: index === 79 ? 2580 : 90000 + (index % 7) * 12000 }));
+          return Response.json({ ...chart, interval, candles: bars,
+            snapshot: { ...chart.snapshot, volume: 2580, averageVolume: 129000, volumeRatio: 0.02 } });
+        }
         return new Response('Not found', { status: 404 });
       };
 

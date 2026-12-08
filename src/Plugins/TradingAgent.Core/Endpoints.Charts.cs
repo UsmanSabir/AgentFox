@@ -113,6 +113,12 @@ public sealed partial class TradingCoreEndpoints
                 var closes = IndicatorSeries.Closes(candles);
                 var sma20 = IndicatorSeries.Sma(closes, 20);
                 var sma50 = IndicatorSeries.Sma(closes, 50);
+                // EMAs from the interval's whole series, as RSI below: an EMA remembers its seed, and the daily one is the value a
+                // rule order reads. Shown when the Trend card is switched to EMA.
+                var ema20 = IndicatorSeries.EmaWithHistory(result.History ?? candles, candles.Count, 20);
+                var ema50 = IndicatorSeries.EmaWithHistory(result.History ?? candles, candles.Count, 50);
+                decimal? lastEma20 = ema20.Length > 0 ? ema20[^1] : null;
+                decimal? lastEma50 = ema50.Length > 0 ? ema50[^1] : null;
                 // RSI from the interval's whole series, sliced to the bars shown: from the window alone its line starts 14 bars in
                 // and stays a point or so off a value computed with history (a rule order's, TradingView's) for its first ~100 bars.
                 // Traded bars only: a no-volume day is not a session (IndicatorSeries.RsiTraded), as a rule order counts them.
@@ -211,6 +217,8 @@ public sealed partial class TradingCoreEndpoints
                         isLive = c.IsLive,
                         sma20 = sma20[i],
                         sma50 = sma50[i],
+                        ema20 = ema20[i],
+                        ema50 = ema50[i],
                         rsi14 = rsi14[i]
                     }),
 
@@ -272,6 +280,10 @@ public sealed partial class TradingCoreEndpoints
                         atrPercent = snapshot.AtrPercent,
                         sma20 = snapshot.Sma20,
                         sma50 = snapshot.Sma50,
+                        // The EMA lines' latest values and the trend read from them by the SMA trend's own rule.
+                        ema20 = lastEma20,
+                        ema50 = lastEma50,
+                        emaTrend = TechnicalAnalyzer.TrendLabel(snapshot.Close, lastEma20, lastEma50, "EMA"),
                         volume = snapshot.Volume,
                         averageVolume = snapshot.AverageVolume,
                         volumeRatio = snapshot.VolumeRatio,

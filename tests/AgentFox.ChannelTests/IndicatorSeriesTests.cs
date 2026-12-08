@@ -105,6 +105,44 @@ public sealed class IndicatorSeriesTests
     }
 
     [TestMethod]
+    public void Ema_IsSeededWithTheSimpleAverageThenStepped()
+    {
+        decimal[] closes = [10m, 11m, 12m, 13m, 20m];
+        var ema = IndicatorSeries.Ema(closes, 3);
+
+        Assert.IsNull(ema[1], "no EMA3 before three closes");
+        Assert.AreEqual(11m, ema[2], "seeded with the average of the first three");
+        Assert.AreEqual(12m, ema[3], "11 + (13 - 11) x 2/4");
+        Assert.AreEqual(16m, ema[4], "12 + (20 - 12) x 2/4");
+        Assert.IsTrue(IndicatorSeries.Ema([1m, 2m], 3).All(v => v is null));
+    }
+
+    [TestMethod]
+    public void EmaWithHistory_IsTheTradedSeriesSlicedToTheBarsShown()
+    {
+        var bars = Series(300);
+        var carried = bars[250] with { Close = bars[250].Close + 9m, Volume = 0 };
+        var withGap = bars.Take(250).Append(carried).Concat(bars.Skip(251)).ToList();
+
+        var shown = IndicatorSeries.EmaWithHistory(withGap, 60, 50);
+        var traded = IndicatorSeries.Ema(IndicatorSeries.Closes(withGap.Where(b => b.Volume > 0)), 50);
+
+        Assert.AreEqual(60, shown.Length);
+        Assert.IsTrue(shown.All(v => v is not null), "warmed up by the history, the line starts at the first bar shown");
+        Assert.AreEqual(traded[^1], shown[^1], "the line is the traded days' EMA");
+        Assert.AreEqual(shown[249 - 240], shown[250 - 240], "the no-trade day repeats the value before it");
+    }
+
+    [TestMethod]
+    public void TrendLabel_ReadsTheEmasByTheSmaRule()
+    {
+        Assert.AreEqual("pulling back (price < EMA20, EMA20 > EMA50)", TechnicalAnalyzer.TrendLabel(9m, 10m, 8m, "EMA"));
+        Assert.AreEqual("uptrend (price > SMA20 > SMA50)", TechnicalAnalyzer.TrendLabel(11m, 10m, 8m));
+        Assert.AreEqual("below EMA20", TechnicalAnalyzer.TrendLabel(9m, 10m, null, "EMA"));
+        Assert.IsNull(TechnicalAnalyzer.TrendLabel(9m, null, null, "EMA"));
+    }
+
+    [TestMethod]
     public void EmptyOrShortInput_ProducesNoValuesRatherThanThrowing()
     {
         Assert.AreEqual(0, IndicatorSeries.Sma([], 20).Length);

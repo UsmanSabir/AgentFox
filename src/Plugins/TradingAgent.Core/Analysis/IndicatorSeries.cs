@@ -97,7 +97,45 @@ public static class IndicatorSeries
     /// volume has no volume information at all (a feed that dropped the column reads 0 everywhere), so every bar is used instead
     /// of none.
     /// </summary>
-    public static decimal?[] RsiTraded(IReadOnlyList<PsxCandle> bars, int period)
+    public static decimal?[] RsiTraded(IReadOnlyList<PsxCandle> bars, int period) =>
+        OverTradedBars(bars, closes => Rsi(closes, period));
+
+    /// <summary>
+    /// Exponential moving average, seeded with the simple average of the first <paramref name="period"/> closes and then moved
+    /// toward each close by 2 / (period + 1): the rule orders' EMA (premium's <c>RuleOrderSettledRsi.Ema</c>), so the chart and a
+    /// rule read one value. Carried unrounded and rounded per bar, like the rule's.
+    /// </summary>
+    public static decimal?[] Ema(IReadOnlyList<decimal> closes, int period)
+    {
+        var result = new decimal?[closes.Count];
+        if (period <= 0 || closes.Count < period) return result;
+
+        decimal ema = 0;
+        for (var i = 0; i < period; i++) ema += closes[i];
+        ema /= period;
+        result[period - 1] = Round(ema);
+        for (var i = period; i < closes.Count; i++)
+        {
+            ema += (closes[i] - ema) * 2m / (period + 1);
+            result[i] = Round(ema);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// <see cref="Ema"/> over the TRADED bars of <paramref name="history"/> (as <see cref="RsiTraded"/> counts them), returning only
+    /// its last <paramref name="shown"/> values. An EMA remembers its seed, so the chart's window alone would start it late and
+    /// leave it off the value a rule order computes from its longer archive.
+    /// </summary>
+    public static decimal?[] EmaWithHistory(IReadOnlyList<PsxCandle> history, int shown, int period)
+    {
+        var full = OverTradedBars(history, closes => Ema(closes, period));
+        var count = Math.Clamp(shown, 0, full.Length);
+        return full[(full.Length - count)..];
+    }
+
+    // An indicator computed over the bars that traded, aligned back to every bar: a no-volume bar repeats the value before it.
+    private static decimal?[] OverTradedBars(IReadOnlyList<PsxCandle> bars, Func<List<decimal>, decimal?[]> compute)
     {
         var result = new decimal?[bars.Count];
         var reportsVolume = bars.Any(b => b.Volume > 0);
@@ -105,12 +143,12 @@ public static class IndicatorSeries
         for (var i = 0; i < bars.Count; i++)
             if (!reportsVolume || bars[i].Volume > 0) traded.Add(i);
 
-        var rsi = Rsi(traded.Select(i => bars[i].Close).ToList(), period);
+        var values = compute(traded.Select(i => bars[i].Close).ToList());
         decimal? last = null;
         var next = 0;
         for (var i = 0; i < bars.Count; i++)
         {
-            if (next < traded.Count && traded[next] == i) last = rsi[next++];
+            if (next < traded.Count && traded[next] == i) last = values[next++];
             result[i] = last;
         }
         return result;
