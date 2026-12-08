@@ -19,6 +19,7 @@
     detailCardPosition, markerDetailsByTime, markerPlacement, markerShape, type MarkerDetailLine
   } from './chartOverlayMarkers';
   import { rsiTipPosition, rsiZone, type RsiZone } from './chartRsiTip';
+  import { averageKind, averagesView } from './chartAverages';
   import {
     closeNotes, dropInAtr, freshness, gapToAverage, planContext, planDrifted, priceChanges, signedPercent,
     trendRelation, trendWords, volumeTile
@@ -441,6 +442,19 @@
     pendingVisibleRange = null;
   }
 
+  // The two average lines follow the Trend card's SMA | EMA switch, in the same colours and styles, so its key names them.
+  // Nulls are dropped rather than zeroed: a zero would draw the line down to the axis for the first bars and look like a crash.
+  function drawAverages(d: ChartData) {
+    if (!sma20Series || !sma50Series) return;
+    const ema = averagesView(d.snapshot, $averageKind).kind === 'ema';
+    const fast = (c: ChartData['candles'][number]) => ema ? c.ema20 : c.sma20;
+    const slow = (c: ChartData['candles'][number]) => ema ? c.ema50 : c.sma50;
+    sma20Series.setData(d.candles.filter(c => fast(c) != null)
+      .map(c => ({ time: c.time as UTCTimestamp, value: fast(c)! })));
+    sma50Series.setData(d.candles.filter(c => slow(c) != null)
+      .map(c => ({ time: c.time as UTCTimestamp, value: slow(c)! })));
+  }
+
   function render(d: ChartData) {
     if (!container) return;
     if (!chart) buildChart(container);
@@ -470,12 +484,7 @@
       color: `${c.close >= c.open ? up : down}55`
     })));
 
-    // Nulls are dropped rather than zeroed: a zero would draw the SMA down to the axis for the first
-    // 20 bars and make it look like a crash.
-    sma20Series.setData(d.candles.filter(c => c.sma20 != null)
-      .map(c => ({ time: c.time as UTCTimestamp, value: c.sma20! })));
-    sma50Series.setData(d.candles.filter(c => c.sma50 != null)
-      .map(c => ({ time: c.time as UTCTimestamp, value: c.sma50! })));
+    drawAverages(d);
     const rsiPoints = d.candles.filter(c => c.rsi14 != null)
       .map(c => ({ time: c.time as UTCTimestamp, value: c.rsi14! }));
     rsiSeries?.setData(rsiPoints);
@@ -1067,10 +1076,18 @@
   // ── Context for the decision: what the labels are made of ──
   // Distances are from snapshot.close, the price the trend label itself was read at, so a sign
   // never disagrees with the words above it.
-  let smaGaps = $derived(data ? {
-    sma20: gapToAverage(data.snapshot.close, data.snapshot.sma20),
-    sma50: gapToAverage(data.snapshot.close, data.snapshot.sma50)
+  let averages = $derived(data ? averagesView(data.snapshot, $averageKind) : null);
+  // Never null where the card reads it (the card renders only with data); the empty view keeps the template simple.
+  let avg = $derived(averages ?? averagesView({ trend: null, sma20: null, sma50: null }, 'sma'));
+  let avgGaps = $derived(data && averages ? {
+    fast: gapToAverage(data.snapshot.close, averages.fast),
+    slow: gapToAverage(data.snapshot.close, averages.slow)
   } : null);
+  // A switch only redraws the two lines; the rest of the chart is untouched.
+  $effect(() => {
+    const d = data, kind = averages?.kind;
+    if (kind) untrack(() => { if (d && chart) drawAverages(d); });
+  });
   // Sessions only mean something on the daily chart; an intraday bar count would not read as days.
   let changes = $derived(data?.interval === '1D' ? priceChanges(data.candles, liveForChart) : null);
   let planCtx = $derived(data ? planContext(data.plan) : null);
@@ -1420,20 +1437,32 @@
           <div><span>Zone</span><b>{data.snapshot.zone}</b>{#if notes.zone}<small class="close-note">{notes.zone}</small>{/if}</div>
           <div><span>RSI(14)</span><b>{data.snapshot.rsi14 ?? '—'}</b>{#if notes.rsi}<small class="close-note">{notes.rsi}</small>{/if}</div>
           <div><span>ATR(14)</span><b>{data.snapshot.atr14 ?? '—'}{#if data.snapshot.atrPercent}{` (${data.snapshot.atrPercent}%)`}{/if}</b></div>
-          <div class="wide" title={data.snapshot.trend ?? undefined}>
-            <span>Trend</span><b>{data.snapshot.trend ? trendWords(data.snapshot.trend) : '—'}{#if data.snapshot.trend && trendRelation(data.snapshot.trend)}<em class="relation">{trendRelation(data.snapshot.trend)}</em>{/if}</b>
+          <div class="wide" title={avg.trend ?? undefined}>
+            <span class="trend-head">Trend
+              <!-- Only when the server sent EMAs; the lines on the chart follow this switch. -->
+              {#if data.snapshot.ema20 != null}
+                <span class="avg-switch" role="group" aria-label="Moving averages">
+                  <button type="button" class:on={avg.kind === 'sma'} aria-pressed={avg.kind === 'sma'}
+                    onclick={() => averageKind.set('sma')}>SMA</button>
+                  <button type="button" class:on={avg.kind === 'ema'} aria-pressed={avg.kind === 'ema'}
+                    onclick={() => averageKind.set('ema')}>EMA</button>
+                </span>
+              {/if}
+            </span>
+            <b>{avg.trend ? trendWords(avg.trend) : '—'}{#if avg.trend && trendRelation(avg.trend)}<em class="relation">{trendRelation(avg.trend)}</em>{/if}</b>
             <!-- The key matches the two lines on the chart, so it also says which line is which. -->
-            {#if data.snapshot.sma20 != null}
-              <small class="sma" title="20-bar average · price is {smaGaps?.sma20 != null ? signedPercent(smaGaps.sma20) : '—'} from it">
-                <i class="key sma20" aria-hidden="true"></i>SMA20 {data.snapshot.sma20}{#if smaGaps?.sma20 != null}{` · ${signedPercent(smaGaps.sma20)}`}{/if}
+            {#if avg.fast != null}
+              <small class="sma" title="20-bar average · price is {avgGaps?.fast != null ? signedPercent(avgGaps.fast) : '—'} from it">
+                <i class="key sma20" aria-hidden="true"></i>{avg.label}20 {avg.fast}{#if avgGaps?.fast != null}{` · ${signedPercent(avgGaps.fast)}`}{/if}
               </small>
             {/if}
-            {#if data.snapshot.sma50 != null}
-              <small class="sma" title="50-bar average · price is {smaGaps?.sma50 != null ? signedPercent(smaGaps.sma50) : '—'} from it">
-                <i class="key sma50" aria-hidden="true"></i>SMA50 {data.snapshot.sma50}{#if smaGaps?.sma50 != null}{` · ${signedPercent(smaGaps.sma50)}`}{/if}
+            {#if avg.slow != null}
+              <small class="sma" title="50-bar average · price is {avgGaps?.slow != null ? signedPercent(avgGaps.slow) : '—'} from it">
+                <i class="key sma50" aria-hidden="true"></i>{avg.label}50 {avg.slow}{#if avgGaps?.slow != null}{` · ${signedPercent(avgGaps.slow)}`}{/if}
               </small>
             {/if}
-            {#if notes.trend}<small class="close-note">{notes.trend}</small>{/if}
+            <!-- The note compares with the SMA trend at the last close, so it belongs to the SMA view only. -->
+            {#if notes.trend && avg.kind === 'sma'}<small class="close-note">{notes.trend}</small>{/if}
           </div>
           {#if changes}
             <div title="Price change over the last 1, 5 and 20 sessions">
@@ -1731,6 +1760,14 @@
   .plan .plan-rule { color:var(--text-3); font-style:normal; }
   .plan .rr.low { color:var(--warning); }
   .metrics small.sma { display:flex; align-items:center; gap:.3rem; }
+  .metrics span.trend-head { display:flex; align-items:center; justify-content:space-between; gap:.4rem; }
+  .avg-switch { display:inline-flex; border:1px solid var(--border-md); border-radius:999px; overflow:hidden; }
+  .avg-switch button {
+    font:inherit; font-size:.6rem; line-height:1; padding:.15rem .45rem; border:0; cursor:pointer;
+    background:none; color:var(--text-3);
+  }
+  .avg-switch button.on { background:color-mix(in srgb, var(--primary) 22%, transparent); color:var(--text); }
+  .avg-switch button:focus-visible { outline:2px solid var(--primary); outline-offset:-2px; }
   .metrics b em.relation { font-style:normal; font-weight:400; font-size:.64rem; color:var(--text-3); margin-left:.4rem; white-space:nowrap; }
   /* Drawn like the chart's own lines: SMA20 solid, SMA50 dashed. */
   .key { width:12px; flex:none; border-top:2px solid var(--primary); }

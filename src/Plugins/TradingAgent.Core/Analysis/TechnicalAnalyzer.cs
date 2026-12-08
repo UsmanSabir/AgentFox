@@ -449,18 +449,23 @@ public static class TechnicalAnalyzer
     private static decimal? AtrPercent(decimal? atr, decimal close) =>
         atr is > 0 && close > 0 ? Round(atr.Value / close * 100m) : null;
 
-    private static string? TrendLabel(decimal close, decimal? sma20, decimal? sma50)
+    /// <summary>
+    /// The trend read from price and a 20- and 50-bar average: "pulling back (price &lt; SMA20, SMA20 &gt; SMA50)". The snapshot
+    /// reads it from the SMAs; the chart also reads it from the EMAs (<paramref name="average"/> "EMA"), by the same rule.
+    /// </summary>
+    public static string? TrendLabel(decimal close, decimal? fast, decimal? slow, string average = "SMA")
     {
-        if (sma20 is null) return null;
-        if (sma50 is null)
-            return close >= sma20 ? "above SMA20" : "below SMA20";
+        if (fast is null) return null;
+        var (f, s) = ($"{average}20", $"{average}50");
+        if (slow is null)
+            return close >= fast ? $"above {f}" : $"below {f}";
 
-        return (close >= sma20, sma20 >= sma50) switch
+        return (close >= fast, fast >= slow) switch
         {
-            (true, true)   => "uptrend (price > SMA20 > SMA50)",
-            (true, false)  => "recovering (price > SMA20, SMA20 < SMA50)",
-            (false, true)  => "pulling back (price < SMA20, SMA20 > SMA50)",
-            (false, false) => "downtrend (price < SMA20 < SMA50)"
+            (true, true)   => $"uptrend (price > {f} > {s})",
+            (true, false)  => $"recovering (price > {f}, {f} < {s})",
+            (false, true)  => $"pulling back (price < {f}, {f} > {s})",
+            (false, false) => $"downtrend (price < {f} < {s})"
         };
     }
 

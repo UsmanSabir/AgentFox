@@ -33,6 +33,8 @@
           isLive: index === 79,
           sma20: index < 19 ? null : 640 + trend,
           sma50: index < 49 ? null : 639 + trend * 0.8,
+          ema20: index < 19 ? null : 642 + trend * 1.1 + Math.sin(index / 6) * 2,
+          ema50: index < 49 ? null : 646 + trend * 0.6,
           rsi14: index < 13 ? null : 48 + Math.sin(index / 5) * 13
         };
       });
@@ -62,7 +64,8 @@
           close: last.close, asOf: new Date().toISOString(), dayChangePercent: -0.57,
           zone: 'AtSupport', setup: 'pulling back', trend: 'pulling back (price < SMA20, SMA20 > SMA50)',
           rsi14: last.rsi14, atr14: 11.5, atrPercent: 1.74, sma20: last.sma20,
-          sma50: last.sma50, volume: last.volume, averageVolume: 310000, volumeRatio: 0.82,
+          sma50: last.sma50, ema20: Math.round(last.ema20 * 100) / 100, ema50: Math.round(last.ema50 * 100) / 100,
+          emaTrend: 'uptrend (price > EMA20 > EMA50)', volume: last.volume, averageVolume: 310000, volumeRatio: 0.82,
           rangeLow: 635, rangeHigh: 665, rangePosition: 0.55, nearestSupport: 642,
           percentAboveSupport: 1.1, nearestResistance: 658, percentBelowResistance: 1.2,
           reasons: ['Price is holding above weekly support.', 'Momentum remains neutral.']
