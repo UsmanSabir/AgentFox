@@ -21,7 +21,7 @@
   import { rsiTipPosition, rsiZone, type RsiZone } from './chartRsiTip';
   import {
     closeNotes, dropInAtr, freshness, gapToAverage, planContext, planDrifted, priceChanges, signedPercent,
-    trendWords, volumeTile
+    trendRelation, trendWords, volumeTile
   } from './chartReadout';
   import {
     trading, CHART_INTERVALS,
@@ -1421,7 +1421,7 @@
           <div><span>RSI(14)</span><b>{data.snapshot.rsi14 ?? '—'}</b>{#if notes.rsi}<small class="close-note">{notes.rsi}</small>{/if}</div>
           <div><span>ATR(14)</span><b>{data.snapshot.atr14 ?? '—'}{#if data.snapshot.atrPercent}{` (${data.snapshot.atrPercent}%)`}{/if}</b></div>
           <div class="wide" title={data.snapshot.trend ?? undefined}>
-            <span>Trend</span><b>{data.snapshot.trend ? trendWords(data.snapshot.trend) : '—'}</b>
+            <span>Trend</span><b>{data.snapshot.trend ? trendWords(data.snapshot.trend) : '—'}{#if data.snapshot.trend && trendRelation(data.snapshot.trend)}<em class="relation">{trendRelation(data.snapshot.trend)}</em>{/if}</b>
             <!-- The key matches the two lines on the chart, so it also says which line is which. -->
             {#if data.snapshot.sma20 != null}
               <small class="sma" title="20-bar average · price is {smaGaps?.sma20 != null ? signedPercent(smaGaps.sma20) : '—'} from it">
@@ -1731,6 +1731,7 @@
   .plan .plan-rule { color:var(--text-3); font-style:normal; }
   .plan .rr.low { color:var(--warning); }
   .metrics small.sma { display:flex; align-items:center; gap:.3rem; }
+  .metrics b em.relation { font-style:normal; font-weight:400; font-size:.64rem; color:var(--text-3); margin-left:.4rem; white-space:nowrap; }
   /* Drawn like the chart's own lines: SMA20 solid, SMA50 dashed. */
   .key { width:12px; flex:none; border-top:2px solid var(--primary); }
   .key.sma50 { border-top:2px dashed var(--accent); }

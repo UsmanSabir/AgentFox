@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   closeNotes, dropInAtr, freshness, gapToAverage, planContext, planDrifted, priceChanges, signedPercent,
-  trendWords, volumeTile, weekdayOf
+  trendRelation, trendWords, volumeTile, weekdayOf
 } from '../src/chartReadout.ts';
 
 const NOW = Date.parse('2026-12-07T06:02:00Z');
@@ -122,6 +122,14 @@ test('signed percentages use a real minus sign and no sign for zero', () => {
 test('trend words drop the bracketed SMA relation, which the tile shows as numbers', () => {
   assert.equal(trendWords('uptrend (price > SMA20 > SMA50)'), 'uptrend');
   assert.equal(trendWords('above SMA20'), 'above SMA20');
+});
+
+test('the trend bracket reads as one chain', () => {
+  assert.equal(trendRelation('pulling back (price < SMA20, SMA20 > SMA50)'), 'price < SMA20 > SMA50');
+  assert.equal(trendRelation('recovering (price > SMA20, SMA20 < SMA50)'), 'price > SMA20 < SMA50');
+  assert.equal(trendRelation('uptrend (price > SMA20 > SMA50)'), 'price > SMA20 > SMA50');
+  assert.equal(trendRelation('downtrend (price < SMA20 < SMA50)'), 'price < SMA20 < SMA50');
+  assert.equal(trendRelation('above SMA20'), null);
 });
 
 test('distance from an average is measured against the average', () => {

@@ -113,6 +113,17 @@ export interface CloseNoteInput {
 export const trendWords = (trend: string) => trend.split(' (')[0];
 
 /**
+ * The bracket of a trend label as one chain, so the order of price and the two averages reads at a
+ * glance: "pulling back (price < SMA20, SMA20 > SMA50)" → "price < SMA20 > SMA50". A label with no
+ * bracket ("above SMA20") already says it in words, so it has none.
+ */
+export function trendRelation(trend: string): string | null {
+  const open = trend.indexOf(' (');
+  if (open < 0 || !trend.endsWith(')')) return null;
+  return trend.slice(open + 2, -1).replace(/, SMA20 /, ' ');
+}
+
+/**
  * A note for each tile whose MEANING today's forming candle has changed since the last close, and
  * nothing for the rest. A number that moved within its band is not news; a band or label that
  * changed is, because it can still change back before the close.
