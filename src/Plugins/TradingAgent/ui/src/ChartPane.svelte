@@ -430,7 +430,9 @@
       if (chart && el.clientWidth > 0) {
         chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
         applyPendingVisibleRange();
-        showRsiReadout();
+        // After a frame: the chart lays its panes out lazily, so reading pane heights now returns the
+        // OLD size, and a shrunk chart left the readout below the plot, over the quote strip.
+        requestAnimationFrame(() => showRsiReadout());
       }
     });
     resizeObserver.observe(el);
@@ -691,6 +693,8 @@
     if (!hovered && value == null) { rsiReadout = null; return; }
     // The pane separator is 1px; the readout sits just inside the RSI pane's top-left corner.
     const paneTop = pricePane.getHeight() + 1;
+    // A pane top past the plot is a stale layout, never a place to draw: hide rather than spill below it.
+    if (container && paneTop >= container.clientHeight) { rsiReadout = null; return; }
     rsiReadout = { top: paneTop, value };
     if (hovered && param!.paneIndex === 1 && value != null) showRsiTip(param!, value, paneTop);
   }

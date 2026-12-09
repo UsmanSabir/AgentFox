@@ -340,7 +340,7 @@
   {/key}
 {/if}
 
-<section class="armed" class:embedded use:orderListNavigation={keyboardMode}>
+<section class="armed-panel" class:embedded use:orderListNavigation={keyboardMode}>
   {#if !embedded}
   <header>
     <div class="head-copy">
@@ -548,15 +548,15 @@
   [data-order-row]:focus-visible, button:focus-visible, input:focus-visible { outline:2px solid var(--primary); outline-offset:-2px; }
   .order-filter { display:flex; align-items:center; gap:.5rem; font-size:.75rem; color:var(--text-2); }
   .order-filter input { min-width:0; padding:.35rem; border:1px solid var(--border-md); border-radius:4px; background:var(--surface-2); color:var(--text); }
-  .armed {
+  .armed-panel {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
     padding: 1rem; display: flex; flex-direction: column; gap: .7rem; margin-bottom: 1.25rem;
   }
-  .armed.embedded { background:none; border:0; border-radius:0; padding:0; margin:0; }
+  .armed-panel.embedded { background:none; border:0; border-radius:0; padding:0; margin:0; }
   .group { margin:0; display:flex; align-items:center; gap:.35rem; font-size:.74rem; font-weight:600; color:var(--text-2); }
-  .armed.embedded .line:empty { display:none; }
+  .armed-panel.embedded .line:empty { display:none; }
   /* The host panel scrolls; a second scroll box inside it hid rows in the merged view. */
-  .armed.embedded .list { max-height:none; overflow:visible; }
+  .armed-panel.embedded .list { max-height:none; overflow:visible; }
   header { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; }
   .head-copy { display: flex; gap: .55rem; align-items: flex-start; color: var(--primary); }
   .head-copy div { display: flex; flex-direction: column; gap: .2rem; }
