@@ -113,6 +113,8 @@
     /** Optional account-level card in Portfolio; absent in the community edition. */
     portfolioExtraBalance?: any | null;
     portfolioHeaderAction?: any | null;
+    /** Optional component in the Persistent orders panel's header, beside Refresh; absent in the community edition. */
+    autoOrdersHeaderAction?: any | null;
     /**
      * Optional: price alerts are shown somewhere else (an edition's own panel), absent in the community edition. When
      * set, the Alerts panel shows technical signals only, and every "Set alert" path (chart, watchlist, alerts) calls
@@ -134,6 +136,7 @@
     symbolExtension = null,
     portfolioExtraBalance = null,
     portfolioHeaderAction = null,
+    autoOrdersHeaderAction = null,
     priceAlertsHost = null,
     showSideNavigation = true,
     showMovers = true,
@@ -765,7 +768,7 @@
       <!-- One panel for every order the app places on the person's behalf: triggers, repeat-until-filled
            and stop-loss. It replaced the separate Waiting orders and Persistent orders panels. -->
       <WorkspacePanel {workspace} id="persistent">
-      <AutoOrdersPanel bind:this={autoOrdersPanel} refreshTick={marketTick} keyboardMode={!!workspace}
+      <AutoOrdersPanel bind:this={autoOrdersPanel} refreshTick={marketTick} keyboardMode={!!workspace} headerAction={autoOrdersHeaderAction}
         on:select={selectChartSymbol}/>
       </WorkspacePanel>
       <WorkspacePanel {workspace} id="alerts">

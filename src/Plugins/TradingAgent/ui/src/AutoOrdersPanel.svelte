@@ -27,9 +27,15 @@
   interface Props {
     refreshTick?: number;
     keyboardMode?: boolean;
+    /**
+     * Optional component an edition puts in the header beside Refresh, rendered with no props. Null in the community
+     * build, which renders nothing there. The same neutral contract as PortfolioPanel's `headerAction`: the component
+     * owns its own wording, state and routes, and nothing in this panel knows what it is.
+     */
+    headerAction?: any | null;
   }
 
-  let { refreshTick = 0, keyboardMode = false }: Props = $props();
+  let { refreshTick = 0, keyboardMode = false, headerAction = null }: Props = $props();
 
   type Chip = 'all' | 'triggers' | 'repeat' | 'stops';
   let chip: Chip = $state('all');
@@ -80,6 +86,7 @@
       </HelpTip>
     </div>
     <div class="actions">
+      {#if headerAction}{@const HeaderAction = headerAction}<HeaderAction/>{/if}
       <label class="toggle"><input type="checkbox" bind:checked={showHistory}
         onchange={() => setTimeout(load)}/> Show history</label>
       <button class="btn btn-ghost icon-only" onclick={load} title="Refresh" aria-label="Refresh persistent orders"><RefreshCw size={13}/></button>
