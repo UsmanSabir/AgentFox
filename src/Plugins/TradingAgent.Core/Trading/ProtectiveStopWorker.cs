@@ -678,9 +678,11 @@ public sealed class ProtectiveStopWorker
     ///
     /// <para>
     /// The same-day discriminator is <c>PersistentOrderWorker</c>'s: a next opening on a LATER date
-    /// means this session has ended, where a same-day one is Friday's lunch break and the order may
-    /// still fill after it. A closed market with no next opening at all counts as over — an unreadable
-    /// forward schedule must not keep a dead stop alive for ever.
+    /// means this session has ended, where a same-day one is Friday's prayer break. The venue clears its
+    /// book at that break too, so a DAY entry cannot fill after it; counting the break as "not over" only
+    /// keeps an already-dead stop waiting until the close, which is the cautious side and costs nothing.
+    /// A closed market with no next opening at all counts as over — an unreadable forward schedule must
+    /// not keep a dead stop alive for ever.
     /// </para>
     /// </summary>
     internal static bool EntrySessionIsOver(MarketStatus market, DateTime createdUtc)

@@ -136,7 +136,9 @@ public static class ArmedOrderPullback
             // No broker call is made on this path, so it must be CERTAIN nothing rests: an idle state
             // (the worker writes these only once it has found no order of ours outstanding), AND no
             // placement from a session that is still going. A Friday midday break is the case this
-            // excludes — an order placed that morning may well be resting through it.
+            // excludes: the venue clears the book at the break, but the persistent worker places the
+            // sell again when trading resumes (PersistentOrderDecisions.ClearedAtBreak), so the sell is
+            // still live for today and is not handed back.
             var idle = intent.State is "active" or "partial";
             var nothingToday = intent.LastAttemptSessionDate is null
                                || intent.LastAttemptSessionDate < today
