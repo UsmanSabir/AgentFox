@@ -99,6 +99,9 @@ public readonly record struct PersistentOrderAttemptClaim(bool Acquired, int Att
 /// </summary>
 public sealed record PersistentOrderAdoption(PersistentOrderPlacement Placement, string Reason);
 
+/// <summary>A break that cleared today's order (<see cref="PersistentOrderDecisions.ClearedAtBreak"/>), and when trading resumes.</summary>
+public sealed record BreakClearance(TimeOnly BreakAt, TimeOnly ResumesAt);
+
 public static class PersistentOrderDecisions
 {
     public static string? ValidateEligibility(string? orderType) =>
@@ -176,6 +179,60 @@ public static class PersistentOrderDecisions
         intent.LastAttemptSessionDate is { } priorDate
         && priorDate < today
         && latestPlacement?.State == "accepted";
+
+    /// <summary>
+    /// When today's order was cleared by the venue at a BREAK between two sittings (Friday's 12:00 prayer
+    /// break), the break that cleared it and when trading resumes; otherwise null. Pure.
+    ///
+    /// <para>
+    /// <b>Why this exists.</b> Reported 2026-12-11: PSX cancels every pending order at Friday's 12:00 break,
+    /// and a keep-working order then sat out the afternoon sitting. A placement is claimed once per trading
+    /// DATE, so the morning's order used up Friday and the intent read "eligible on the next trading date"
+    /// while the market traded again from 14:32. The venue's own clearing, not a fill, a refusal or the
+    /// owner, ended that order, so the afternoon sitting is owed a placement exactly as the next day is.
+    /// </para>
+    ///
+    /// <para>
+    /// Three facts must all hold, and each closes a way to place twice. The placement is today's and
+    /// <c>accepted</c> (or already <c>lapsed</c> by this same rule on an earlier pass whose new claim did not
+    /// go through). A sitting that is NOT the day's last ended after it was placed and before now, so the
+    /// order rested into a clearing. And the broker reading the caller judged it by was taken after that
+    /// break began: a reading from before the placement would not list it, and absence from it would prove
+    /// nothing. Nothing can rest, fill or be cleared during a break, so a reading from inside it is enough.
+    /// </para>
+    /// </summary>
+    public static BreakClearance? ClearedAtBreak(
+        PersistentOrderPlacement? latestPlacement,
+        DateOnly today,
+        IReadOnlyList<(TimeOnly Start, TimeOnly End)>? sittings,
+        DateTime pktNow,
+        DateTime snapshotCheckedUtc)
+    {
+        if (latestPlacement is null || latestPlacement.SessionDate != today) return null;
+        if (latestPlacement.State is not ("accepted" or "lapsed")) return null;
+        if (sittings is not { Count: >= 2 } || DateOnly.FromDateTime(pktNow) != today) return null;
+
+        var placedPkt = Market.PsxTime.Now(latestPlacement.CreatedUtc);
+        var readPkt = Market.PsxTime.Now(snapshotCheckedUtc);
+        if (DateOnly.FromDateTime(placedPkt) != today || DateOnly.FromDateTime(readPkt) != today) return null;
+
+        var now = TimeOnly.FromDateTime(pktNow);
+        var placed = TimeOnly.FromDateTime(placedPkt);
+        var read = TimeOnly.FromDateTime(readPkt);
+        var ordered = sittings.OrderBy(s => s.Start).ToList();
+        if (now >= ordered[^1].End) return null;
+
+        // The LATEST qualifying break: an order placed before a first break and never re-placed is cleared
+        // by the first, and any later one only says it is still gone.
+        BreakClearance? found = null;
+        for (var i = 0; i < ordered.Count - 1; i++)
+        {
+            var breakAt = ordered[i].End;
+            if (placed < breakAt && breakAt <= now && read >= breakAt)
+                found = new BreakClearance(breakAt, ordered[i + 1].Start);
+        }
+        return found;
+    }
 
     /// <summary>
     /// How long the UNATTENDED retry waits after <paramref name="consecutiveFailures"/> attempts have

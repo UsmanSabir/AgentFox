@@ -1170,11 +1170,24 @@ public sealed class PersistentOrderWorker : BackgroundService, IMarketSessionOpe
         {
             var marketNow = _calendar.GetStatus();
             // NextOpenPkt now projects across weekends and holidays. Today's session has ended when
-            // the next opening belongs to a later trading date; a same-day opening is Friday's lunch
-            // break and the native order may still be relevant to today's lifecycle.
+            // the next opening belongs to a later trading date; a same-day opening is Friday's prayer
+            // break, which is not the end of the trading date.
             var dayEnded = !marketNow.IsOpen
                 && (marketNow.NextOpenPkt is null
                     || DateOnly.FromDateTime(marketNow.NextOpenPkt.Value) > today);
+
+            // The break CLEARS the venue's book (every pending order is cancelled at 12:00), so the
+            // morning's order is gone for a reason that is neither a fill nor a refusal, and the
+            // afternoon sitting is owed a placement. Until 2026-12-11 it fell through to "eligible on the
+            // next trading date" and sat the afternoon out. See PersistentOrderDecisions.ClearedAtBreak.
+            if (!dayEnded
+                && PersistentOrderDecisions.ClearedAtBreak(latestPlacement, today,
+                       _calendar.SessionsOn(today), marketNow.PktNow, snapshot.CheckedUtc) is { } cleared)
+            {
+                await PlaceAgainAfterBreakAsync(
+                    intent, latestPlacement!, cleared, marketNow.IsOpen, ownNumbers, snapshot, today, ct);
+                return;
+            }
 
             if (latestPlacement?.State == "accepted" && dayEnded)
             {
@@ -1215,6 +1228,25 @@ public sealed class PersistentOrderWorker : BackgroundService, IMarketSessionOpe
                 intent, DateTime.UtcNow, today, ownOrderIsResting: false, out _))
             return;
 
+        if (await PrepareUnattendedPlacementAsync(intent, ownNumbers, snapshot, today, ct) is not { } ready)
+            return;
+
+        await PlaceAsync(intent, today, ready.Authorization, ct, ready.Quantity);
+    }
+
+    /// <summary>
+    /// The checks every UNATTENDED placement passes before it claims an attempt: what a SELL may still
+    /// sell, the quantity left to place, and the approval ladder. Each refusal is written onto the intent
+    /// and answered null. Shared by the day's first placement and the one after a break
+    /// (<see cref="PlaceAgainAfterBreakAsync"/>), so the two cannot drift on what is safe to send.
+    /// </summary>
+    private async Task<(int Quantity, ExecutionAuthorization? Authorization)?> PrepareUnattendedPlacementAsync(
+        PersistentOrderIntent intent,
+        IReadOnlySet<string> ownNumbers,
+        BrokerReconciliationSnapshot snapshot,
+        DateOnly today,
+        CancellationToken ct)
+    {
         int? availableToSell = null;
         if (intent.Action.Equals("SELL", StringComparison.OrdinalIgnoreCase))
         {
@@ -1230,7 +1262,7 @@ public sealed class PersistentOrderWorker : BackgroundService, IMarketSessionOpe
                 await _repository.SetPersistentOrderProgressAsync(intent.IntentId,
                     intent.FilledQuantity, intent.FilledQuantity > 0 ? "partial" : "active",
                     availability.Reason + " No recurring order was placed.", ct);
-                return;
+                return null;
             }
             availableToSell = availability.AvailableQuantity;
         }
@@ -1242,7 +1274,7 @@ public sealed class PersistentOrderWorker : BackgroundService, IMarketSessionOpe
             await _repository.SetPersistentOrderProgressAsync(intent.IntentId,
                 intent.FilledQuantity, intent.FilledQuantity > 0 ? "partial" : "active",
                 "No uncommitted holding is currently available for this recurring SELL; no order was placed.", ct);
-            return;
+            return null;
         }
 
         var signal = intent.ToSignal(quantity);
@@ -1255,11 +1287,70 @@ public sealed class PersistentOrderWorker : BackgroundService, IMarketSessionOpe
             await _repository.SetPersistentOrderProgressAsync(intent.IntentId,
                 intent.FilledQuantity, intent.FilledQuantity > 0 ? "partial" : "active",
                 $"Ready to place, but unattended execution is not authorised: {approval.Reason}", ct);
-            return;
+            return null;
         }
 
-        await PlaceAsync(intent with { FilledQuantity = intent.FilledQuantity },
-            today, approval.Authorization, ct, quantity);
+        return (quantity, approval.Authorization);
+    }
+
+    /// <summary>
+    /// Today's order was cleared by the venue at a break (<see cref="PersistentOrderDecisions.ClearedAtBreak"/>):
+    /// closes that placement as lapsed and, once the next sitting is open, places the remainder again.
+    ///
+    /// <para>
+    /// The lapse goes through <see cref="HoldForUnlinkedFillAsync"/> first, exactly as the close's does: a
+    /// fill this ledger failed to link would otherwise be bought or sold a second time this afternoon. The
+    /// new attempt is claimed by <c>TryClaimPersistentOrderAfterBreakAsync</c>, which only succeeds while
+    /// today's latest attempt is that lapsed one, so two passes cannot both place. It is unattended, so it
+    /// takes the same trading-day, order-window and approval checks as the day's first placement.
+    /// </para>
+    /// </summary>
+    private async Task PlaceAgainAfterBreakAsync(
+        PersistentOrderIntent intent,
+        PersistentOrderPlacement latestPlacement,
+        BreakClearance cleared,
+        bool marketIsOpen,
+        IReadOnlySet<string> ownNumbers,
+        BrokerReconciliationSnapshot snapshot,
+        DateOnly today,
+        CancellationToken ct)
+    {
+        if (latestPlacement.State == "accepted")
+        {
+            if (await HoldForUnlinkedFillAsync(intent, latestPlacement, ownNumbers, snapshot, ct))
+                return;
+
+            await _repository.SetPersistentOrderPlacementStateAsync(latestPlacement.PlacementId, "lapsed",
+                $"The venue cleared its book at the {cleared.BreakAt:HH:mm} break with this order still resting.", ct);
+            _logger.LogWarning(
+                "[PersistentOrders] {Symbol} ({IntentId}): order #{OrderNo} was cleared by the venue at the "
+                + "{BreakAt:HH:mm} break; {Remaining} share(s) are placed again from {ResumesAt:HH:mm}.",
+                intent.Symbol, intent.IntentId, latestPlacement.BrokerOrderNo ?? "unknown", cleared.BreakAt,
+                intent.RemainingQuantity, cleared.ResumesAt);
+            _activity?.Info("Orders", $"{intent.Symbol}: keep-working order cleared at the break",
+                $"The exchange cancelled every pending order at {cleared.BreakAt:HH:mm}. "
+                + $"{intent.RemainingQuantity:N0} share(s) are placed again when trading resumes at {cleared.ResumesAt:HH:mm}.",
+                symbol: intent.Symbol);
+        }
+
+        var state = intent.FilledQuantity > 0 ? "partial" : "active";
+        var waiting = $"The exchange cleared today's order at the {cleared.BreakAt:HH:mm} break. "
+            + $"{intent.RemainingQuantity} share(s) are placed again when trading resumes at {cleared.ResumesAt:HH:mm}.";
+        if (!string.Equals(intent.State, state, StringComparison.Ordinal)
+            || !string.Equals(intent.StateReason, waiting, StringComparison.Ordinal))
+            await _repository.SetPersistentOrderProgressAsync(intent.IntentId, intent.FilledQuantity, state, waiting, ct);
+
+        if (!marketIsOpen || !MayPlaceUnattendedOn(today)) return;
+        if (!_orderWindow.Evaluate().Allowed) return;
+        if (DateTime.UtcNow >= intent.ExpiresUtc || intent.RemainingQuantity <= 0) return;
+
+        if (await PrepareUnattendedPlacementAsync(intent, ownNumbers, snapshot, today, ct) is not { } ready)
+            return;
+
+        var claim = await _repository.TryClaimPersistentOrderAfterBreakAsync(intent.IntentId, today, ct);
+        if (!claim.Acquired) return;
+
+        await ExecuteClaimedAsync(intent, today, claim, ready.Authorization, ct, ready.Quantity);
     }
 
     private async Task<PersistentOrderSubmissionResult> PlaceAsync(

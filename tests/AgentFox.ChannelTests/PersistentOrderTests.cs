@@ -258,6 +258,86 @@ public sealed class PersistentOrderTests
             [Placement("accepted")], Today, Now, out _));
     }
 
+    // ── Friday's prayer break clears the book (reported 2026-12-11) ──────────────────────────────────
+    private static readonly DateOnly Friday = new(2026, 12, 11);
+    private static readonly IReadOnlyList<(TimeOnly Start, TimeOnly End)> FridaySittings =
+        [(new TimeOnly(9, 17), new TimeOnly(12, 0)), (new TimeOnly(14, 32), new TimeOnly(16, 30))];
+
+    /// <summary>A Friday PKT wall-clock time as UTC (PKT is UTC+5, no daylight saving).</summary>
+    private static DateTime FridayUtc(int hour, int minute) =>
+        new DateTime(2026, 12, 11, hour, minute, 0, DateTimeKind.Utc).AddHours(-5);
+
+    private static DateTime FridayPkt(int hour, int minute) => new(2026, 12, 11, hour, minute, 0);
+
+    private static PersistentOrderPlacement FridayPlacement(string state, int hour, int minute) =>
+        Placement(state) with { SessionDate = Friday, CreatedUtc = FridayUtc(hour, minute) };
+
+    [TestMethod]
+    public void BreakClearance_AMorningOrderIsOwedAPlacementInTheAfternoonSitting()
+    {
+        var cleared = PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 10, 5), Friday, FridaySittings, FridayPkt(14, 33), FridayUtc(14, 32));
+
+        Assert.IsNotNull(cleared);
+        Assert.AreEqual(new TimeOnly(12, 0), cleared.BreakAt);
+        Assert.AreEqual(new TimeOnly(14, 32), cleared.ResumesAt);
+    }
+
+    [TestMethod]
+    public void BreakClearance_IsKnownDuringTheBreak_AndForAPreOpenOrder()
+    {
+        Assert.IsNotNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 10, 5), Friday, FridaySittings, FridayPkt(13, 0), FridayUtc(12, 1)));
+        Assert.IsNotNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 8, 47), Friday, FridaySittings, FridayPkt(14, 40), FridayUtc(14, 33)));
+    }
+
+    [TestMethod]
+    public void BreakClearance_StillAppliesToAPlacementThisRuleAlreadyLapsed()
+    {
+        // The lapse was written but the claim did not go through (approval, window): the next pass retries.
+        Assert.IsNotNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("lapsed", 10, 5), Friday, FridaySittings, FridayPkt(14, 45), FridayUtc(14, 40)));
+    }
+
+    [TestMethod]
+    public void BreakClearance_NeedsABrokerReadingTakenAfterTheBreakBegan()
+    {
+        // A reading from before the break, or before the order existed, cannot show it gone.
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 10, 5), Friday, FridaySittings, FridayPkt(14, 33), FridayUtc(11, 50)));
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 10, 5), Friday, FridaySittings, FridayPkt(14, 33), FridayUtc(10, 0)));
+    }
+
+    [TestMethod]
+    public void BreakClearance_NeverAppliesToTheAfternoonsOwnOrder_OrAfterTheClose()
+    {
+        // The afternoon's placement was made after the break, so the break did not clear it.
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 14, 33), Friday, FridaySittings, FridayPkt(15, 0), FridayUtc(14, 59)));
+        // After the last sitting the close cleared it, and the next trading date places it as before.
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 10, 5), Friday, FridaySittings, FridayPkt(16, 31), FridayUtc(16, 31)));
+    }
+
+    [TestMethod]
+    public void BreakClearance_IgnoresFailuresOtherDatesAndSingleSittingDays()
+    {
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("failed", 10, 5), Friday, FridaySittings, FridayPkt(14, 33), FridayUtc(14, 32)));
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("unknown", 10, 5), Friday, FridaySittings, FridayPkt(14, 33), FridayUtc(14, 32)));
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 10, 5) with { SessionDate = Friday.AddDays(-1) },
+            Friday, FridaySittings, FridayPkt(14, 33), FridayUtc(14, 32)));
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 10, 5), Friday,
+            [(new TimeOnly(9, 32), new TimeOnly(15, 30))], FridayPkt(14, 33), FridayUtc(14, 32)));
+        Assert.IsNull(PersistentOrderDecisions.ClearedAtBreak(
+            FridayPlacement("accepted", 10, 5), Friday, null, FridayPkt(14, 33), FridayUtc(14, 32)));
+    }
+
     private static PersistentOrderPlacement Failed(int attempt) =>
         Placement("failed") with { Attempt = attempt, PlacementId = $"placement-{attempt}" };
 

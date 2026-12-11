@@ -1161,8 +1161,8 @@ public sealed class WatchlistMonitorWorker : BackgroundService, IMarketSessionOp
 
         var market = _calendar.GetStatus();
         var today = DateOnly.FromDateTime(market.PktNow);
-        // A later date's open, not merely "shut": Friday's midday break is shut too, and an order placed
-        // that morning may still be resting through it.
+        // A later date's open, not merely "shut": Friday's midday break is shut too, and a keep-working
+        // order the break cleared is placed again when trading resumes (PersistentOrderDecisions.ClearedAtBreak).
         var sessionEnded = !market.IsOpen
             && market.NextOpenPkt is { } nextOpen
             && DateOnly.FromDateTime(nextOpen) > today;

@@ -167,6 +167,37 @@ public sealed class PersistentPlacementRetryTests
     }
 
     [TestMethod]
+    public async Task AnOrderClearedAtTheBreakMayBePlacedAgainOnce()
+    {
+        // Friday, 2026-12-11: the venue clears the book at 12:00, and the afternoon sitting is owed a
+        // placement. The claim needs today's latest attempt to be the LAPSED one, so it succeeds once.
+        var repository = NewRepository();
+        var intentId = await ArmIntentAsync(repository);
+
+        var morning = await repository.TryClaimPersistentOrderAttemptAsync(intentId, Session);
+        var placement = Placement(intentId, morning.Attempt) with { State = "accepted" };
+        await repository.RecordPersistentOrderPlacementAsync(placement, "resting", "morning order");
+
+        Assert.IsFalse((await repository.TryClaimPersistentOrderAfterBreakAsync(intentId, Session)).Acquired,
+            "an order still accepted (not lapsed) must not be placed a second time");
+
+        await repository.SetPersistentOrderPlacementStateAsync(placement.PlacementId, "lapsed");
+        await repository.SetPersistentOrderProgressAsync(intentId, 0, "active", "cleared at the break");
+
+        var afternoon = await repository.TryClaimPersistentOrderAfterBreakAsync(intentId, Session);
+        Assert.IsTrue(afternoon.Acquired);
+        Assert.AreNotEqual(morning.Attempt, afternoon.Attempt);
+        await repository.RecordPersistentOrderPlacementAsync(
+            Placement(intentId, afternoon.Attempt) with { State = "accepted" }, "resting", "afternoon order");
+
+        await repository.SetPersistentOrderProgressAsync(intentId, 0, "active", "afternoon order gone");
+        Assert.IsFalse((await repository.TryClaimPersistentOrderAfterBreakAsync(intentId, Session)).Acquired,
+            "only a lapsed LATEST attempt licenses another; the afternoon's own order does not");
+        Assert.IsFalse((await repository.TryClaimPersistentOrderAttemptAsync(intentId, Session)).Acquired,
+            "the ordinary once-a-date claim is unchanged");
+    }
+
+    [TestMethod]
     public async Task TheSameAttemptTwiceIsStillRefused()
     {
         // Widening the key must not switch it off. Re-recording an attempt number that already has a row
