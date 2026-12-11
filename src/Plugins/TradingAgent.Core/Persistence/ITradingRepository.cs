@@ -190,6 +190,17 @@ public interface ITradingRepository
         DateOnly sessionDate,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// Claims a further same-day attempt only when today's latest attempt is <c>lapsed</c>: the venue
+    /// cleared it at a break between sittings (Friday's prayer break), so the next sitting may place the
+    /// remainder again. The worker decides that with <c>PersistentOrderDecisions.ClearedAtBreak</c>; this
+    /// is the compare-and-set that keeps two passes from both placing.
+    /// </summary>
+    Task<TradingAgent.Trading.PersistentOrderAttemptClaim> TryClaimPersistentOrderAfterBreakAsync(
+        string intentId,
+        DateOnly sessionDate,
+        CancellationToken ct = default);
+
     Task RecordPersistentOrderPlacementAsync(
         TradingAgent.Trading.PersistentOrderPlacement placement,
         string intentState,
