@@ -80,9 +80,18 @@ few requests a day.
 - **When the site fails:** `available: false` with `error` and `retryAfterUtc`. A bad date or a range
   over 31 days answers 400.
 
+`GET /trading/investor-flows/sector?symbol=XYZ` answers a stock's PSX sector:
+`{ enabled, available, symbol, sectorCode, sectorName }`. It exists for a view that shows how a stock's
+sector traded, since NCCPL publishes flows by sector and never by stock. It is read from the shared,
+briefly cached PSX market watch, so it adds no upstream read. `available: false` means the market watch
+lists no sector for that symbol, or could not be read.
+
+The caller decides which NCCPL sector the stock falls under, by matching names against the sectors in the
+reading it shows ("Oil & Gas" and "Oil and Gas" compare equal). NCCPL names about ten sectors and groups
+every other sector as "All other Sectors".
+
 ## Open
 
-- **How to show it to users** (owner, 2026-12-13): not decided. The route exists so the choice can be made
-  against real data.
+- **Where users see it:** an edition's UI draws it from these two routes. No chat tool reads them yet.
 - **Licensing.** The data is NCCPL's. Before customers see it, a data licence from NCCPL or a broker
   partner should replace SCS.

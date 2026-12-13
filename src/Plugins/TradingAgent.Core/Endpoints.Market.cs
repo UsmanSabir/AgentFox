@@ -309,6 +309,45 @@ public sealed partial class TradingCoreEndpoints
             }
         });
 
+        // A stock's PSX sector, for a view that shows how that sector traded: NCCPL publishes flows by
+        // sector, never by stock. Read from the shared market watch, which is cached briefly, so asking
+        // costs no extra upstream read. Which NCCPL sector the stock falls under (NCCPL names about ten
+        // sectors and groups the rest as "All other Sectors") is left to the caller, which holds the
+        // sector names of the reading it shows.
+        trading.MapGet("/investor-flows/sector", async (
+            InvestorFlowClient flows,
+            PsxDataClient psx,
+            string? symbol,
+            CancellationToken ct) =>
+        {
+            if (!flows.Enabled)
+                return Results.Ok(new { enabled = false });
+
+            var s = symbol?.Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(s) || s.Length > 24)
+                return Results.BadRequest(new { error = "A symbol is required." });
+
+            try
+            {
+                var watch = await psx.GetMarketWatchAsync(ct);
+                var code = watch.GetValueOrDefault(s)?.Sector?.Trim();
+                return string.IsNullOrEmpty(code)
+                    ? Results.Ok(new { enabled = true, available = false, symbol = s })
+                    : Results.Ok(new
+                    {
+                        enabled = true,
+                        available = true,
+                        symbol = s,
+                        sectorCode = code,
+                        sectorName = AhlSectors.Name(code) ?? code
+                    });
+            }
+            catch (HttpRequestException)
+            {
+                return Results.Ok(new { enabled = true, available = false, symbol = s });
+            }
+        });
+
         // What the agent is doing right now, and what it just did.
         //
         // The status endpoints above each answer for ONE subsystem and answer in state ("healthy",
