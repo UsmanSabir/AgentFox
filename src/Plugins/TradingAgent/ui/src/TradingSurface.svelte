@@ -153,6 +153,15 @@
   /** Brings a workspace panel forward (opening it if the layout lacks it), for an edition's toolbar controls. */
   export function focusPanel(id: string) { workspace?.focusPanel(id); }
 
+  /** Filters the watchlist to the first watched sector `match` accepts and brings it forward, for an edition's panels. False when no
+   *  watched stock is in such a sector: the filter stays as it was (a closed watchlist has been opened to ask). */
+  export async function showWatchlistSector(match: (sectorName: string) => boolean): Promise<boolean> {
+    if (!workspaceWatchlist) { workspace?.focusPanel('watchlist'); await tick(); }
+    const shown = workspaceWatchlist?.showSector(match) ?? false;
+    if (shown) workspace?.focusPanel('watchlist');
+    return shown;
+  }
+
   /** Proposal inbox: open-only by default, since a decision queue should read as empty when it is. */
   let showResolvedProposals = $state(false);
   let proposalBusy: string | null = $state<string | null>(null);

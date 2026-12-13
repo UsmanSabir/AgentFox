@@ -81,6 +81,14 @@
     trigger.focus();
   }
 
+  /** Picks the first watched sector whose name `match` accepts, as if chosen from the menu. False, and nothing changes, when none does. */
+  export function showSector(match: (name: string) => boolean): boolean {
+    const found = sectors.find(sector => match(sector.name));
+    if (!found) return false;
+    selection = { kind: 'sector', name: found.name };
+    return true;
+  }
+
   async function openMenu() {
     menuError = '';
     query = '';

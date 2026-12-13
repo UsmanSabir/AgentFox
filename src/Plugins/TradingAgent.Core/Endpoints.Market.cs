@@ -49,6 +49,7 @@ namespace TradingAgent;
 ///   <item><description><c>/feed/depth</c></description></item>
 ///   <item><description><c>/feed/depth/focus</c></description></item>
 ///   <item><description><c>/feed/status</c></description></item>
+///   <item><description><c>/investor-flows</c></description></item>
 ///   <item><description><c>/monitor/status</c></description></item>
 ///   <item><description><c>/movers</c></description></item>
 ///   <item><description><c>/movers/sectors</c></description></item>
@@ -235,6 +236,116 @@ public sealed partial class TradingCoreEndpoints
                 asOf = snapshot.LastUpdate,
                 sectors = AhlMovers.SectorRotation(snapshot, new AhlMovers.Filter(index))
             });
+        });
+
+        // NCCPL's daily investor flows (FIPI/LIPI): who bought and sold, by investor type and by sector.
+        // No dates: the latest published day. `from`/`to` (yyyy-MM-dd, at most 31 days): that period's sum,
+        // with each day's rows too when `daily=true`. End of day only; see docs/investor-flows.md.
+        trading.MapGet("/investor-flows", async (
+            InvestorFlowClient flows,
+            string? from,
+            string? to,
+            bool? daily,
+            CancellationToken ct) =>
+        {
+            if (!flows.Enabled)
+                return Results.Ok(new { enabled = false, source = InvestorFlowClient.SourceName });
+
+            static DateOnly? ParseDay(string? s) =>
+                DateOnly.TryParseExact(s, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d) ? d : null;
+
+            var fromDay = ParseDay(from);
+            var toDay = ParseDay(to);
+            if ((from is not null && fromDay is null) || (to is not null && toDay is null))
+                return Results.BadRequest(new { error = "Dates are yyyy-MM-dd." });
+
+            try
+            {
+                if (fromDay is null && toDay is null)
+                {
+                    var latest = await flows.GetLatestAsync(ct);
+                    return Results.Ok(new
+                    {
+                        enabled = true,
+                        available = latest is not null,
+                        source = InvestorFlowClient.SourceName,
+                        today = flows.Today,
+                        latest,
+                        retrievedAtUtc = DateTime.UtcNow
+                    });
+                }
+
+                var period = await flows.GetPeriodAsync(fromDay ?? toDay!.Value, toDay ?? fromDay!.Value, ct);
+                return Results.Ok(new
+                {
+                    enabled = true,
+                    available = period.Days.Count > 0,
+                    source = InvestorFlowClient.SourceName,
+                    today = flows.Today,
+                    period.From,
+                    period.To,
+                    publishedDays = period.Days.Select(d => d.Date),
+                    period.NotPublished,
+                    period.SectorTotals,
+                    period.InvestorTotals,
+                    days = daily == true ? period.Days : null,
+                    retrievedAtUtc = DateTime.UtcNow
+                });
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+            catch (InvestorFlowUnavailableException ex)
+            {
+                return Results.Ok(new
+                {
+                    enabled = true,
+                    available = false,
+                    source = InvestorFlowClient.SourceName,
+                    error = ex.Message,
+                    retryAfterUtc = ex.RetryAfterUtc
+                });
+            }
+        });
+
+        // A stock's PSX sector, for a view that shows how that sector traded: NCCPL publishes flows by
+        // sector, never by stock. Read from the shared market watch, which is cached briefly, so asking
+        // costs no extra upstream read. Which NCCPL sector the stock falls under (NCCPL names about ten
+        // sectors and groups the rest as "All other Sectors") is left to the caller, which holds the
+        // sector names of the reading it shows.
+        trading.MapGet("/investor-flows/sector", async (
+            InvestorFlowClient flows,
+            PsxDataClient psx,
+            string? symbol,
+            CancellationToken ct) =>
+        {
+            if (!flows.Enabled)
+                return Results.Ok(new { enabled = false });
+
+            var s = symbol?.Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(s) || s.Length > 24)
+                return Results.BadRequest(new { error = "A symbol is required." });
+
+            try
+            {
+                var watch = await psx.GetMarketWatchAsync(ct);
+                var code = watch.GetValueOrDefault(s)?.Sector?.Trim();
+                return string.IsNullOrEmpty(code)
+                    ? Results.Ok(new { enabled = true, available = false, symbol = s })
+                    : Results.Ok(new
+                    {
+                        enabled = true,
+                        available = true,
+                        symbol = s,
+                        sectorCode = code,
+                        sectorName = AhlSectors.Name(code) ?? code
+                    });
+            }
+            catch (HttpRequestException)
+            {
+                return Results.Ok(new { enabled = true, available = false, symbol = s });
+            }
         });
 
         // What the agent is doing right now, and what it just did.
