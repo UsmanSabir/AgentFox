@@ -509,6 +509,11 @@
     await loadArchive();
   }
 
+  /** Filters to the first watched sector `match` accepts (WatchlistFilters.showSector); false when no watched stock is in one. */
+  export function showSector(match: (sectorName: string) => boolean): boolean {
+    return filters?.showSector(match) ?? false;
+  }
+
   export function focusSearch() {
     if (searchInput?.isConnected) {
       searchInput.focus();
