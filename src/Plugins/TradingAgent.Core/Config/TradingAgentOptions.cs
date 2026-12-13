@@ -499,6 +499,22 @@ public class TradingAgentOptions
     /// <summary>Base URL of the official PSX data portal used for quotes and price history.</summary>
     public string PsxDataBaseUrl { get; set; } = "https://dps.psx.com.pk";
 
+    // ── Investor flows (FIPI/LIPI) ────────────────────────────────────────────
+
+    /// <summary>
+    /// Read NCCPL's daily investor flows (FIPI/LIPI: who bought and sold, by investor type and by
+    /// sector) through <see cref="InvestorFlowsBaseUrl"/>. Default true. Display only: nothing
+    /// trades on it. See docs/investor-flows.md.
+    /// </summary>
+    public bool InvestorFlowsEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Where the FIPI/LIPI tables are asked for: SCS Trade's page methods
+    /// (<c>{base}/FIPILIPI.aspx/loadfipisector</c> and friends). A hosting machine points every agent
+    /// at its shared cache instead, so the site sees one client however many agents run.
+    /// </summary>
+    public string InvestorFlowsBaseUrl { get; set; } = "https://scstrade.com";
+
     /// <summary>
     /// Also pull recent company and market headlines (Google News RSS, keyless) into the research
     /// evidence. Disable to research from PSX price data only (e.g. no outbound internet policy).

@@ -137,6 +137,8 @@ public sealed class TradingAgentRuntime
         // over the local calendar so the pre-open (OHO) order window is not silently forfeited.
         services.AddSingleton<OrderWindow>();
         services.AddSingleton<PsxDataClient>();
+        // NCCPL's daily FIPI/LIPI flows (docs/investor-flows.md). Display only; reads nothing until asked.
+        services.AddSingleton<InvestorFlowClient>();
 
         // ── Live quotes ───────────────────────────────────────────────────────
         // Prices reach the plugin through ILiveQuoteSource rather than PsxDataClient directly, so the

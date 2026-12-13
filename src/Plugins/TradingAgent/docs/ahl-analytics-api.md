@@ -433,6 +433,7 @@ fallback or those rows silently vanish.
 `/api/v3/portfolio-investments?type={foreign|local}` (FIPI/LIPI flows) both return
 `{"response":"success","message":"No data found","data":null}` for every period value tried. The
 FIPI/LIPI foreign-flow dataset — which would be genuinely valuable on PSX — is **not provisioned**.
+The same NCCPL figures are now read from another source; see [investor-flows.md](investor-flows.md).
 `/api/v3/payouts/industry-average` 404s.
 
 ## What this changes for the plugin
