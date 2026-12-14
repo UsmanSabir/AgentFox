@@ -125,6 +125,25 @@ public sealed class PositionModesTests
     }
 
     [TestMethod]
+    public void TheWeeklyCloseMustBeMoreThanTheBufferBelowTheAverage()
+    {
+        Assert.AreEqual(1m, Options.InvestmentMode.WeeklyAverageBufferPct, "owner 2026-12-14: 1%");
+        var flat = Enumerable.Repeat(100m, 41).ToArray();
+        // magma, 2026-12-14: HUBC closed 0.09% under its average and was proposed for sale.
+        Assert.IsNull(PositionModes.WeeklyCloseBelowAverage("HUBC", Weeks([.. flat, 99.91m]), 40, 1m), "0.09% under is noise");
+        Assert.IsNull(PositionModes.WeeklyCloseBelowAverage("HUBC", Weeks([.. flat, 99.5m]), 40, 1m), "inside the buffer");
+
+        var broke = PositionModes.WeeklyCloseBelowAverage("HUBC", Weeks([.. flat, 98m]), 40, 1m);
+        Assert.IsNotNull(broke, "2% under is past a 1% buffer");
+        StringAssert.Contains(broke!.Reason, "is 2% below its 40-week average 99.95");   // the average includes the week itself
+
+        var dippedThenBroke = PositionModes.WeeklyCloseBelowAverage("HUBC", Weeks([.. flat, 99.5m, 97m]), 40, 1m);
+        Assert.IsNotNull(dippedThenBroke, "a week inside the buffer does not use up the first time");
+        Assert.IsNull(PositionModes.WeeklyCloseBelowAverage("HUBC", Weeks([.. flat, 97m, 96m]), 40, 1m),
+            "already past the buffer last week: proposed then");
+    }
+
+    [TestMethod]
     public void TheInvestmentStopIsFifteenPercentBelowTheHighestWeeklyCloseSinceOpening()
     {
         var weekly = Weeks(250m, 200m, 180m, 190m);

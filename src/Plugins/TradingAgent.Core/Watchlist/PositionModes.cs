@@ -98,17 +98,26 @@ public static class PositionModes
     /// The weekly-close rule: the last completed weekly close is below its <c>weeks</c>-week average and the week before
     /// was at or above its own — the first close below, so a stock that stays below is proposed once, not every week.
     /// Needs <c>weeks</c> + 1 completed weeks; fewer is unknown and never fires.
+    ///
+    /// <para>"Below" means more than <paramref name="bufferPct"/>% below (owner, 2026-12-14: magma's HUBC closed 210.97 against
+    /// an average of 211.16, 0.09% under, and was proposed for sale on that). Both weeks are judged against the same
+    /// buffered line, so a week that dipped under the average but not past the buffer does not use up the "first time":
+    /// a close 0.5% under one week and 2% under the next proposes on the second.</para>
     /// </summary>
-    public static ExitCandidate? WeeklyCloseBelowAverage(string symbol, IReadOnlyList<PsxEodClose> weekly, int weeks)
+    public static ExitCandidate? WeeklyCloseBelowAverage(string symbol, IReadOnlyList<PsxEodClose> weekly, int weeks,
+        decimal bufferPct = 0m)
     {
         if (weeks < 2 || weekly.Count < weeks + 1) return null;
-        decimal Average(int end) => weekly.Skip(end - weeks + 1).Take(weeks).Average(c => c.Close);
+        var factor = 1m - Math.Clamp(bufferPct, 0m, 50m) / 100m;
+        decimal Line(int end) => weekly.Skip(end - weeks + 1).Take(weeks).Average(c => c.Close) * factor;
         var last = weekly.Count - 1;
-        var average = Average(last);
-        if (weekly[last].Close >= average || weekly[last - 1].Close < Average(last - 1)) return null;
+        var line = Line(last);
+        if (weekly[last].Close >= line || weekly[last - 1].Close < Line(last - 1)) return null;
 
+        var average = line / factor;
+        var under = (average - weekly[last].Close) / average * 100m;
         return new ExitCandidate("weekly-average", symbol,
-            $"{symbol}'s weekly close {weekly[last].Close:0.##} (week of {weekly[last].Date:yyyy-MM-dd}) is below its "
+            $"{symbol}'s weekly close {weekly[last].Close:0.##} (week of {weekly[last].Date:yyyy-MM-dd}) is {under:0.#}% below its "
             + $"{weeks}-week average {average:0.##} for the first time.", AtNextOpen: true);
     }
 

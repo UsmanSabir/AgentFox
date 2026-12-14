@@ -66,6 +66,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 | `StopFallback.BelowClosePct` | `15` | % below the last close | — | The last-resort fallback proposal; INVESTMENT: below the lower of the buy rate and the last close. |
 | `StopFallback.MinAtrBelowPrice` | `2` | × ATR14 | — | A first stop proposed closer than this to the price (lower of last close and buy rate) is replaced by the fallback; a raise closer than this to the price (lower of last close and newest price) is not applied, and you are told. Also the room a stop worked again after a buy below it must leave. 0 = off. |
 | `InvestmentMode.WeeklyAverageWeeks` | `40` | weeks | — | INVESTMENT: a weekly close below this average proposes an exit (first close below only). |
+| `InvestmentMode.WeeklyAverageBufferPct` | `1` | % below the average | — | INVESTMENT: how far below that average the weekly close must be to count. 0 = any close below. |
 
 ## Pre-event
 

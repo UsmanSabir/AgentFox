@@ -97,6 +97,8 @@ public static class ProtectionParameters
             "A first stop proposed closer than this to the price (lower of last close and buy rate) is replaced by the fallback; a raise closer than this to the price (lower of last close and newest price) is not applied, and you are told. Also the room a stop worked again after a buy below it must leave. 0 = off."),
         new("Position modes", "InvestmentMode.WeeklyAverageWeeks", "weeks",
             "INVESTMENT: a weekly close below this average proposes an exit (first close below only)."),
+        new("Position modes", "InvestmentMode.WeeklyAverageBufferPct", "% below the average",
+            "INVESTMENT: how far below that average the weekly close must be to count. 0 = any close below."),
 
         new("Pre-event", "PreEvent.TradingDaysBefore", "trading days", "How far ahead of an event to propose or alert. 0 = off."),
         new("Pre-event", "PreEvent.TradeTrimPct", "% of the position", "TRADE: the share proposed for sale ahead of the event."),

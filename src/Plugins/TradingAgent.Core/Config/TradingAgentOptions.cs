@@ -1029,6 +1029,12 @@ public sealed class InvestmentModeOptions
 
     /// <summary>A completed weekly close below this many weeks' average proposes an exit. Default 40.</summary>
     public int WeeklyAverageWeeks { get; set; } = 40;
+
+    /// <summary>
+    /// How far, percent, the weekly close must fall below that average before it counts. Default 1 (owner, 2026-12-14:
+    /// a close 0.09% under proposed a sale). 0 = any close below.
+    /// </summary>
+    public decimal WeeklyAverageBufferPct { get; set; } = 1m;
 }
 
 /// <summary>
