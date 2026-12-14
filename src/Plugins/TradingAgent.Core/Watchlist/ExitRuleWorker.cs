@@ -165,7 +165,8 @@ public sealed class ExitRuleWorker : BackgroundService
                 {
                     var weekly = PositionModes.WeeklyCloses(closes, today);
                     if (weekly.Count > 0
-                        && PositionModes.WeeklyCloseBelowAverage(plan.Symbol, weekly, options.InvestmentMode.WeeklyAverageWeeks) is { } week
+                        && PositionModes.WeeklyCloseBelowAverage(plan.Symbol, weekly, options.InvestmentMode.WeeklyAverageWeeks,
+                            options.InvestmentMode.WeeklyAverageBufferPct) is { } week
                         && _done.Add($"weekly:{plan.Symbol}:{weekly[^1].Date:yyyyMMdd}"))
                         fired.Add((week, settled.Close, $"weekly:{plan.Symbol}:{weekly[^1].Date:yyyyMMdd}", 1m));
                 }
@@ -180,7 +181,9 @@ public sealed class ExitRuleWorker : BackgroundService
         {
             var all = held[candidate.Symbol];
             var quantity = fraction >= 1m ? all : Math.Max(1, (int)Math.Floor(all * fraction));
-            await ApplyAsync(repository, candidate, Math.Min(all, quantity), reference, key, action, ct);
+            var plan = plans.First(p => p.Symbol.Equals(candidate.Symbol, StringComparison.OrdinalIgnoreCase));
+            await ApplyAsync(repository, candidate, Math.Min(all, quantity), reference, key, action,
+                saved.ContainsKey(candidate.Symbol), PositionModes.Effective(plan), ct);
         }
         return fired.Select(f => f.Candidate).ToList();
     }
@@ -227,8 +230,10 @@ public sealed class ExitRuleWorker : BackgroundService
         catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogWarning(ex, "[ExitRules] Decision-log row not written."); }
     }
 
+    /// <param name="planSaved">Whether the holding has a saved position plan; false means its mode's default rules fired
+    /// (owner, 2026-12-14: "an exit rule in your position plan" read as something the person had set up).</param>
     private async Task ApplyAsync(ITradingRepository repository, ExitCandidate exit, int quantity, decimal reference,
-        string key, ExitRuleAction action, CancellationToken ct)
+        string key, ExitRuleAction action, bool planSaved, string mode, CancellationToken ct)
     {
         if (_reported.Contains(key)) return;
         var limit = Math.Round(reference * (1m - _options.Value.StopLimitOffsetPct / 100m), 2, MidpointRounding.AwayFromZero);
@@ -238,7 +243,9 @@ public sealed class ExitRuleWorker : BackgroundService
             {
                 orders = new[] { new { action = "SELL", symbol = exit.Symbol, quantity, price = limit, order_type = "LIMIT" } },
                 source_message = $"exit-rule:{key}",
-                rationale = $"{exit.Rule}: {exit.Reason}"
+                rationale = $"{exit.Rule}: {exit.Reason}",
+                plan_saved = planSaved,
+                position_mode = mode
             });
             var id = await repository.CreateProposalAsync($"exit-rule:{key}", json, _policy.Current().Version, ct);
             var created = DateTime.UtcNow;
