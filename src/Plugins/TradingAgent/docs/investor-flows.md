@@ -193,6 +193,16 @@ rate (quarantined ÷ days with figures), the same per year, the quarantined and 
 background and answers at once: `{ enabled, started, backfill }`; `started: false` means one is already
 running. Defaults: 18 Jul 2016 to today.
 
+`GET /trading/investor-flows/sector?symbol=XYZ` answers a stock's PSX sector:
+`{ enabled, available, symbol, sectorCode, sectorName }`. It exists for a view that shows how a stock's
+sector traded, since NCCPL publishes flows by sector and never by stock. It is read from the shared,
+briefly cached PSX market watch, so it adds no upstream read. `available: false` means the market watch
+lists no sector for that symbol, or could not be read.
+
+The caller decides which NCCPL sector the stock falls under, by matching names against the sectors in the
+reading it shows ("Oil & Gas" and "Oil and Gas" compare equal). NCCPL names about ten sectors and groups
+every other sector as "All other Sectors".
+
 ## Backfill and coverage
 
 The backfill walks every trading day in its range, oldest first, through the same read path as the route,
@@ -210,15 +220,55 @@ so every day is stored, checked against its neighbours and judged exactly as a l
   rebuilding: a quarantine or absence rate that is not negligible in a calibration window means that
   window's figures were not what they seemed.
 
-`GET /trading/investor-flows/sector?symbol=XYZ` answers a stock's PSX sector:
-`{ enabled, available, symbol, sectorCode, sectorName }`. It exists for a view that shows how a stock's
-sector traded, since NCCPL publishes flows by sector and never by stock. It is read from the shared,
-briefly cached PSX market watch, so it adds no upstream read. `available: false` means the market watch
-lists no sector for that symbol, or could not be read.
+### Coverage, 2026-12-15
 
-The caller decides which NCCPL sector the stock falls under, by matching names against the sectors in the
-reading it shows ("Oil & Gas" and "Oil and Gas" compare equal). NCCPL names about ten sectors and groups
-every other sector as "All other Sectors".
+The first full run (18 Jul 2016 – 15 Dec 2026), read back from the store without refetching anything:
+
+| | days |
+| --- | --- |
+| trading days | 2,581 |
+| valid | 2,565 |
+| quarantined | 3 (0.12% of the days with figures) |
+| absent | 9 (0.35%) |
+| unread | 3: 19 Apr 2019, 19 Jun 2020, 3 Nov 2020. The source answers HTTP 500 for them, every time |
+| pending | 1 (today) |
+| holidays found from PSX's data | 136 weekdays the calendar does not know |
+
+Over 1 Nov 2025 – 11 Dec 2026: 277 trading days, 276 valid and 1 quarantined (3 Dec 2026). Over 2022 – 11 Dec
+2026: 1,225 trading days, 1,219 valid, 2 quarantined and 4 absent.
+
+**The quarantined days:**
+
+| day | copied from | back | tables matched |
+| --- | --- | --- | --- |
+| Fri 4 Dec 2020 | Thu 3 Dec 2020 | 1 trading day | `loadlipi` only, both checks |
+| Wed 5 Jun 2024 | Tue 4 Jun 2024 | 1 trading day | `loadlipi` only, both checks |
+| Thu 3 Dec 2026 | Tue 1 Dec 2026 | 2 trading days, past a valid 2 Dec | all three, all six checks |
+
+**Absent:** 1 Sep 2016, 13 Mar 2018, 17 Feb 2020, 6 Nov 2020, 14 Oct 2021, 3 Mar 2022, 6 and 8 Mar 2023,
+8 Dec 2023. None since.
+
+**What the profile shows:**
+
+- Every quarantined, absent and unread day stands alone, between valid days. No two are adjacent, and the
+  quarantined days are 620 and 864 trading days apart.
+- No quarantined or absent day is next to a holiday: the quarantined days are all 3 or more trading days from one,
+  and the absent ones 2 or more. Weekday and position in the month show nothing that 3 events could support.
+- Every copy came from the last one or two published days. A 10-day lookback is far more than that needs.
+- So the source does not corrupt figures at random. It sometimes serves its previous publication for a day,
+  either one table left unrefreshed (2020, 2024) or a whole day filed under the wrong date (2026). It is
+  rare, about one day in two or three years, isolated, and has no calendar trigger, so it cannot be
+  predicted for a given day. It can only be caught, which the check does. Absent and HTTP 500 days look like
+  separate failures, with no visible link to the repeats.
+
+**Check strength.** 838 of the 2,568 days with figures were compared with fewer than 10 earlier days with
+figures. Ten of them, 18–29 Jul 2016, had fewer than 10 earlier days at all: 18 Jul was compared with none, 19
+Jul with one. The other 828 lost slots to holidays the calendar does not know this far back and to absent
+days, because the lookback takes the calendar's trading days. For the copies seen so far, a lag of 1 or 2,
+only 18 Jul 2016, and 19 Jul 2016 for a lag of 2, could have been missed.
+
+**Final verdicts:** 2,545 of 2,578. The rest are the 28 days that compare with an unread day (up to ten after each),
+whose comparison is incomplete until it is read, the four days not yet settled, and today.
 
 ## Open
 
