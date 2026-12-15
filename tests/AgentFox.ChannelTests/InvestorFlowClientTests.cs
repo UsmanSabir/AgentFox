@@ -109,12 +109,16 @@ public sealed class InvestorFlowClientTests
         }
     }
 
-    private static InvestorFlowClient Client(FakeSite site, Clock clock, bool enabled = true) => new(
+    private static InvestorFlowClient Client(
+        FakeSite site, Clock clock, bool enabled = true, IInvestorFlowStore? store = null,
+        Func<DateOnly, CancellationToken, Task<bool?>>? psxTraded = null) => new(
         Options.Create(new TradingAgentOptions { InvestorFlowsEnabled = enabled, InvestorFlowsBaseUrl = "https://flows.test/" }),
         new WeekdayCalendar(),
         NullLogger<InvestorFlowClient>.Instance,
         new HttpClient(site),
-        clock);
+        clock,
+        store,
+        psxTraded);
 
     // ── parsing ──────────────────────────────────────────────────────────────
 
@@ -279,7 +283,9 @@ public sealed class InvestorFlowClientTests
         {
             Assert.IsTrue(q.Evidence.Contains($"{table}: the same rows as 2026-12-01"), string.Join(" | ", q.Evidence));
             Assert.IsTrue(q.Evidence.Contains($"{table}: the same net for every investor type as 2026-12-01"), string.Join(" | ", q.Evidence));
+            CollectionAssert.IsSubsetOf(new[] { $"{table}:content-hash", $"{table}:net-by-type" }, q.Checks!.ToArray(), "which checks fired, as codes");
         }
+        Assert.AreEqual(InvestorFlowDayState.Quarantined, (await client.GetDayAsync(copy)).State);
         var cementFipi = period.SectorTotals.Single(r => r.Sector == "Cement" && r.InvestorType == "FIPI");
         Assert.AreEqual(new[] { 1, 2, 4 }.Sum(d => K($"12/{d:00}/2026") / 1000m), cementFipi.NetUsdMillions,
             "the repeat counts neither as figures nor as zero: it is simply absent");
@@ -416,5 +422,152 @@ public sealed class InvestorFlowClientTests
         Assert.IsFalse(client.Enabled);
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => client.GetDayAsync(Thursday));
         Assert.AreEqual(0, site.Requests.Count);
+    }
+    // ── the store ────────────────────────────────────────────────────────────
+
+    [TestMethod]
+    public async Task TheEarlierDaysComeFromTheStore_SoARestartedAgentReadsADayInThreeRequests()
+    {
+        var site = new FakeSite();
+        var store = new InMemoryInvestorFlowStore();
+        await Client(site, new Clock(FridayEvening), store: store).GetDayAsync(Thursday);
+        Assert.AreEqual(33, site.Requests.Count, "a cold store reads the day and the ten trading days before it");
+
+        // A new process over the same store: Friday's ten earlier days are all stored, so only Friday is asked.
+        var restarted = Client(site, new Clock(FridayEvening), store: store);
+        var friday = await restarted.GetDayAsync(Friday);
+
+        Assert.IsTrue(friday.Published);
+        Assert.AreEqual(36, site.Requests.Count);
+        Assert.AreEqual(3, site.AskedFor("12/11/2026"));
+        Assert.AreEqual(3, site.AskedFor("12/10/2026"), "a stored earlier day is not asked again");
+    }
+
+    [TestMethod]
+    public async Task AnEmptyPastDay_IsAbsentWhenPsxTraded_AHolidayWhenItDidNot_AndPendingWhenUnknown()
+    {
+        var site = new FakeSite();
+        var defaults = site.Answer;
+        site.Answer = (method, date) => date is "12/02/2026" or "12/03/2026" or "12/04/2026" or "12/11/2026"
+            ? (HttpStatusCode.OK, Nothing) : defaults(method, date);
+        var asked = new ConcurrentQueue<DateOnly>();
+        var client = Client(site, new Clock(FridayEvening), psxTraded: (day, _) =>
+        {
+            asked.Enqueue(day);
+            return Task.FromResult<bool?>(day.Day switch { 2 => true, 3 => false, _ => null });
+        });
+        var absent = new DateOnly(2026, 12, 2);
+        var holiday = new DateOnly(2026, 12, 3);
+        var unknown = new DateOnly(2026, 12, 4);
+
+        var period = await client.GetPeriodAsync(new DateOnly(2026, 12, 1), Friday);
+
+        CollectionAssert.AreEqual(new[] { absent }, period.Absent.ToArray(), "PSX traded and the source has nothing: absent");
+        CollectionAssert.AreEqual(new[] { unknown, Friday }, period.NotPublished.ToArray(), "unconfirmed, and today before its release");
+        Assert.IsFalse(period.Days.Any(d => d.Date == absent || d.Date == holiday || d.Date == unknown));
+        Assert.IsFalse(period.Absent.Contains(holiday) || period.NotPublished.Contains(holiday), "both sources empty: a holiday, in no list");
+        Assert.AreEqual(5, period.Days.Count);
+        Assert.IsFalse(asked.Contains(Friday), "today's emptiness is never checked against PSX");
+
+        var day = await client.GetDayAsync(absent);
+        Assert.AreEqual(InvestorFlowDayState.Absent, day.State);
+        Assert.IsFalse(day.Published);
+        Assert.AreEqual(0, day.Sectors.Count + day.Investors.Count, "an absent day is not a day of zero flow");
+        Assert.AreEqual(InvestorFlowDayState.Closed, (await client.GetDayAsync(holiday)).State);
+        Assert.AreEqual(1, asked.Count(d => d == absent), "a settled absent day's verdict is final: PSX is not asked again");
+    }
+
+    [TestMethod]
+    public async Task ASettledDayIsNeverFetchedAgain_AnUnsettledOneIsFetchedOnceMoreWhenItCanSettle()
+    {
+        var site = new FakeSite();
+        var clock = new Clock(FridayEvening);
+        var store = new InMemoryInvestorFlowStore();
+        var client = Client(site, clock, store: store);
+
+        await client.GetDayAsync(Thursday);
+        Assert.IsFalse((await store.GetInvestorFlowDaysAsync(Thursday, Thursday))[Thursday].Settled, "fetched the next day: still revisable");
+
+        clock.Now += TimeSpan.FromDays(7);
+        await client.GetDayAsync(Thursday);
+        Assert.AreEqual(6, site.AskedFor("12/10/2026"), "fetched once more when it can settle");
+        var stored = (await store.GetInvestorFlowDaysAsync(Thursday, Thursday))[Thursday];
+        Assert.IsTrue(stored.Settled);
+        Assert.IsTrue(stored.Verdict!.Final);
+
+        clock.Now += TimeSpan.FromDays(30);
+        await client.GetDayAsync(Thursday);
+        Assert.AreEqual(6, site.AskedFor("12/10/2026"), "a settled day is immutable");
+    }
+
+    [TestMethod]
+    public async Task AStoredCopyIsServed_WhenAFreshOneCannotBeHad()
+    {
+        var site = new FakeSite();
+        var clock = new Clock(FridayEvening);
+        var client = Client(site, clock);
+        await client.GetDayAsync(Thursday);
+
+        var defaults = site.Answer;
+        site.Answer = (method, date) => date == "12/10/2026" ? (HttpStatusCode.ServiceUnavailable, "") : defaults(method, date);
+        clock.Now += InvestorFlowClient.RecentDayTtl + TimeSpan.FromMinutes(1);
+        var day = await client.GetDayAsync(Thursday);
+
+        Assert.AreEqual(6, site.AskedFor("12/10/2026"), "it did try");
+        Assert.IsTrue(day.Published, "the stored copy, rather than a failure");
+    }
+
+    // ── the backfill ─────────────────────────────────────────────────────────
+
+    private sealed class Lifetime : Microsoft.Extensions.Hosting.IHostApplicationLifetime
+    {
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => CancellationToken.None;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() { }
+    }
+
+    private static InvestorFlowBackfillRunner Runner(InvestorFlowClient client, IInvestorFlowStore store) =>
+        new(client, store, new Lifetime(), NullLogger<InvestorFlowBackfillRunner>.Instance, TimeSpan.Zero, TimeSpan.Zero);
+
+    [TestMethod]
+    public async Task TheBackfill_StopsAndCarriesOn_WithoutAskingForAnyDayTwice_AndEndsOnTheCoverage()
+    {
+        var site = SiteRepeating("12/03/2026", "12/01/2026");
+        var store = new InMemoryInvestorFlowStore();
+        var client = Client(site, new Clock(FridayEvening), store: store);
+        var start = new DateOnly(2026, 12, 1);
+
+        // Stopped while 7 Dec is being read: the shared request still completes and is stored.
+        using var stop = new CancellationTokenSource();
+        var defaults = site.Answer;
+        site.Answer = (method, date) =>
+        {
+            if (date == "12/07/2026") stop.Cancel();
+            return defaults(method, date);
+        };
+        var first = await Runner(client, store).RunAsync(start, null, stop.Token);
+        StringAssert.Contains(first.Message, "carries on");
+        Assert.IsNull(first.Coverage);
+
+        var second = await Runner(client, store).RunAsync(start, null);
+        foreach (var date in site.Requests.Select(r => JsonDocument.Parse(r.Body).RootElement.GetProperty("date1").GetString()).Distinct())
+            Assert.AreEqual(3, site.AskedFor(date!), $"{date} asked once across both passes");
+
+        var coverage = second.Coverage!;
+        Assert.AreEqual(9, coverage.TradingDays);
+        Assert.AreEqual(8, coverage.Valid);
+        Assert.AreEqual(1, coverage.Quarantined);
+        Assert.AreEqual(new DateOnly(2026, 12, 3), coverage.QuarantinedDays.Single().Date);
+        Assert.AreEqual(Math.Round(100m / 9, 2), coverage.QuarantineRatePercent);
+        Assert.AreEqual(2026, coverage.Years.Single().Year);
+        StringAssert.Contains(coverage.Headline, "1 quarantined (11.11% of the days with figures)");
+
+        // A third pass skips the settled days without a request and asks nothing for the rest, which are fresh.
+        var asked = site.Requests.Count;
+        var third = await Runner(client, store).RunAsync(start, null);
+        Assert.AreEqual(4, third.DaysAlreadyVerified, "1–4 Dec: fetched seven days on or later, with settled earlier days");
+        Assert.AreEqual(0, third.DaysFetched);
+        Assert.AreEqual(asked, site.Requests.Count);
     }
 }

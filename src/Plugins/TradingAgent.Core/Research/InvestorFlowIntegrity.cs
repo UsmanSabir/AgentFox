@@ -10,9 +10,10 @@ namespace TradingAgent.Research;
 /// answered 3 Dec 2026 with 1 Dec's rows on all three tables (two byte-identical, the third the same rows in another
 /// order). Such a day is a known GAP, never zero flow: it carries no rows, it is left out of every sum, and a reader is
 /// told it is missing. <see cref="RepeatOf"/> is the earliest earlier day it matched; <see cref="Evidence"/> names each
-/// check that matched, table by table.
+/// check that matched, table by table, in words; <see cref="Checks"/> names the same checks as codes,
+/// <c>{table}:content-hash</c> and <c>{table}:net-by-type</c>, each once.
 /// </summary>
-public sealed record InvestorFlowQuarantine(DateOnly Date, DateOnly RepeatOf, IReadOnlyList<string> Evidence);
+public sealed record InvestorFlowQuarantine(DateOnly Date, DateOnly RepeatOf, IReadOnlyList<string> Evidence, IReadOnlyList<string>? Checks = null);
 
 /// <summary>What one table's answer for one day looks like, for comparing days: a canonical hash and the net per investor type.</summary>
 internal sealed record TableFingerprint(string Table, int Rows, string ContentHash, IReadOnlyDictionary<string, decimal> NetByType);
@@ -110,6 +111,7 @@ internal static class InvestorFlowIntegrity
         IEnumerable<(DateOnly Date, IReadOnlyList<TableFingerprint> Tables)> earlier)
     {
         var evidence = new List<string>();
+        var checks = new List<string>();
         DateOnly? repeatOf = null;
         foreach (var (date, theirs) in earlier.Where(e => e.Date < day).OrderByDescending(e => e.Date))
         {
@@ -121,18 +123,20 @@ internal static class InvestorFlowIntegrity
                 if (mine.ContentHash == other.ContentHash)
                 {
                     evidence.Add($"{mine.Table}: the same rows as {date:yyyy-MM-dd}");
+                    checks.Add($"{mine.Table}:content-hash");
                     matched = true;
                 }
                 if (SameTotals(mine.NetByType, other.NetByType))
                 {
                     evidence.Add($"{mine.Table}: the same net for every investor type as {date:yyyy-MM-dd}");
+                    checks.Add($"{mine.Table}:net-by-type");
                     matched = true;
                 }
                 // The earliest match is the original: a later one may itself be a copy of it.
                 if (matched) repeatOf = date;
             }
         }
-        return repeatOf is { } original ? new InvestorFlowQuarantine(day, original, evidence) : null;
+        return repeatOf is { } original ? new InvestorFlowQuarantine(day, original, evidence, checks.Distinct().ToList()) : null;
     }
 
     internal static bool SameTotals(IReadOnlyDictionary<string, decimal> a, IReadOnlyDictionary<string, decimal> b) =>

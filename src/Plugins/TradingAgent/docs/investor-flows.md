@@ -73,37 +73,87 @@ figures, the later one is the one the source failed to update. Tables with no ro
 A withheld day is a **quarantine**, a known gap, **never zero flow**:
 
 - It carries no rows. It is in no total, not in `publishedDays`/`days`, and not in `notPublished`.
-- Both route answers list it in `quarantined[]` as `{ date, repeatOf, evidence[] }`. `repeatOf` is the
-  earliest matching day; `evidence` names each check that matched, table by table.
+- Both route answers list it in `quarantined[]` as `{ date, repeatOf, evidence[], checks[] }`. `repeatOf`
+  is the earliest matching day; `evidence` says in words what matched, table by table, and `checks` gives
+  the same as codes (`loadfipi:content-hash`, `loadlipi:net-by-type`, …).
 - The latest-day answer passes over a withheld day to the one before it, and lists the day it passed.
 - Anything counting days in a row (the panel's selling streak, the Portfolio review's runs) skips the
   day. It must not read the gap as a day without flow, which would end every streak at it.
-- It is logged once per cached answer at Warning:
+- It is logged at Warning once, when the day is first judged a repeat:
   `[InvestorFlows] 2026-12-03 withheld: the source served 2026-12-01's figures for it (…)`.
-- Nothing is interpolated or made up for it. If the source corrects the day, the next read after its
-  cache entry expires serves it.
+- Nothing is interpolated or made up for it. If the source corrects the day before it settles (below),
+  the next read serves the correction.
 
-**The cost:** checking a day means reading the 10 trading days before it, and those reads are cached like
-any other day. A cold single day is 11 days × 3 requests where it was 3, and a cold month is about 31 × 3
-where it was about 21 × 3. A settled day is then kept 12 h, and hosted agents share one cache for the
-site. An earlier day that cannot be read is left out of the comparison. That weakens one check; it does
-not withhold the day. It is asked again after its failure expires.
+**The cost:** checking a day means comparing it with the 10 trading days before it. Those are read from
+the store (below), and fetched only when one is missing, so a day is 3 requests once its neighbours are
+stored. An earlier day that cannot be read is left out of the comparison. That weakens one check; it does
+not withhold the day, and the verdict is not final until every neighbour has been read.
 
 **Backfill, 2026-12-15** (16 Nov – 15 Dec 2026 through the real client, plus the 10 trading days before
 16 Nov): **one** day withheld, 3 Dec as a repeat of 1 Dec, matched by both checks on all three tables.
 
-## Requests and caching
+## Day states
+
+Every trading day from 18 Jul 2016 has one of five states, and they are never folded into one another.
+Only a **valid** day has figures. None of the others is zero flow, and nothing is interpolated for any of
+them.
+
+| state | meaning | in the route answers |
+| --- | --- | --- |
+| `Valid` | figures that passed both checks | `publishedDays[]`, the totals, `days[]` |
+| `Quarantined` | the source served an earlier day's figures (above) | `quarantined[]` |
+| `Absent` | the source answered empty on a day PSX traded (1 Sep 2016, for one) | `absent[]` |
+| `Closed` | the source answered empty and PSX did not trade either: a holiday the calendar does not know | in no list |
+| `Pending` | empty, and not yet known which of the two: today before the evening release, or PSX could not be read | `notPublished[]` |
+
+**Absent or closed is decided by PSX's own market data**, not by the calendar, which knows weekends and the
+configured holidays only. An empty day is checked against PSX's historical market day for that date
+(`PsxDataClient`, POST `/historical`): rows mean PSX traded, so the day is absent; no rows, asked once more
+two seconds later in case the first answer was throttled, mean it did not, so the day is closed. Measured
+2026-12-15: 1 Sep 2016 has 406 PSX rows, 12–13 Sep 2016 (Eid) have none. If PSX cannot be read the day
+stays pending and is asked again on a later read. Days the calendar already marks as weekends or holidays,
+future days and days before 18 Jul 2016 are never asked at all and carry no state.
+
+## Storage and settled days
+
+Days are **stored in the trading database**, beside the ledger (`SqliteTradingRepository`), so a restart
+keeps them and history reaches back years. Two tables:
+
+- `investor_flow_tables`, one row per day and table: the parsed rows (gzipped JSON), the row count, the
+  canonical content hash, the net by investor type, when it was fetched, and that table's verdict
+  (`rows`, `empty`, or `repeat`).
+- `investor_flow_days`, one row per day: when it was fetched, whether it is settled, and the day's
+  verdict: state, `repeatOf`, evidence, check codes, whether PSX traded, when it was judged, and whether the
+  verdict is final.
+
+**A day is settled `InvestorFlowsSettledAfterDays` PSX calendar days after its date (default 7).** A
+settled day's tables are **immutable**: they are never fetched again and a save over them is refused. A
+day is fetched once more when it first becomes settleable, so the copy that becomes permanent is one taken
+after that window, not on the evening of release. Before then a stored day is refetched when its copy has
+aged: after 30 minutes for a day within 3 days of today (it may still be published or corrected), after 12
+hours otherwise. A refetch that fails serves the stored copy.
+
+Seven days because NCCPL releases a day the same evening, and corrections, where they happen, come in the
+following days. The one repeat measured so far (3 Dec 2026) was still served 12 days later, so a source
+that never corrects itself is settled as it is, and its verdict says so.
+
+**A verdict is final** once the day and all 10 neighbours it was compared with are stored and settled
+(and, for an empty day, PSX answered). A final verdict is never recomputed or overwritten.
+
+**Retention (§0.1):** no age limit. The store is bounded by the calendar: about 250 trading days a year at
+about 5 KB a day gzipped, so about 13 MB for the ten years since 2016. Nothing sweeps it; deleting the
+trading database deletes it.
+
+## Requests
 
 - **One day at a time, three requests for each day.** Every agent behind a shared cache therefore asks
   the same questions.
-- **Days not asked at all:** days the market calendar says were not traded, and future days. They are
-  answered empty.
-- **At most two requests in flight per agent.** A period is at most **31 days**.
-- **Every day is also compared with the 10 trading days before it** (see "A day served twice"), which are
-  read and cached like any other day.
-- **Cached in memory, one entry per day:** a day within 3 days of today for **30 min** (it may still be
-  published or corrected), an older day for **12 h**, a failure for **5 min**. The cache holds at most
-  400 days. Expired entries are swept on every new entry, and a restart drops everything.
+- **Days not asked at all:** days the market calendar says were not traded, future days, days before 18 Jul
+  2016, and stored days that are settled or still fresh (above).
+- **At most two requests in flight per agent**, and one fetch per day at a time however many readers ask.
+  A period is at most **31 days**.
+- **A failed fetch is remembered for 5 minutes** (at most 400 days), so a broken site is not asked again
+  on every read. That memory is the only thing held in memory; a restart drops it.
 
 **Hosted agents** set `Plugins__TradingAgent__InvestorFlowsBaseUrl=http://stockji-psx:8081`, which points
 them at the hosting machine's shared cache (premium `deploy/hosted/vm/psx/nginx.conf`). The site then sees
@@ -116,20 +166,49 @@ few requests a day.
 | --- | --- | --- |
 | `InvestorFlowsEnabled` | `true` | off: the route answers `enabled: false` and nothing is asked |
 | `InvestorFlowsBaseUrl` | `https://scstrade.com` | the shared cache's address on a hosting machine |
+| `InvestorFlowsSettledAfterDays` | `7` | PSX calendar days after which a stored day is settled and never fetched again (at least 1) |
 
 ## The route
 
 `GET /trading/investor-flows`
 
 - **No dates:** the latest published day, looking back up to 10 days. The answer is
-  `{ enabled, available, source, today, latest: { date, sectors[], investors[], published, quarantine }, quarantined[] }`.
-  `quarantined[]` lists any withheld day passed over on the way.
+  `{ enabled, available, source, today, latest: { date, sectors[], investors[], published, quarantine }, quarantined[], absent[] }`.
+  `quarantined[]` and `absent[]` list any withheld or absent day passed over on the way.
 - **`?from=yyyy-MM-dd&to=yyyy-MM-dd`** (either one alone means that single day): the period's
-  `sectorTotals[]` and `investorTotals[]`, plus `publishedDays[]`, `notPublished[]` (trading days with
-  nothing yet) and `quarantined[]` (days withheld as repeats, in neither list nor any total). Add
-  `daily=true` to also get each day's rows in `days[]`.
+  `sectorTotals[]` and `investorTotals[]`, plus `publishedDays[]`, `notPublished[]` (pending days),
+  `quarantined[]` (days withheld as repeats) and `absent[]` (days the source left empty while PSX traded).
+  The last three are in no total. A closed day is in no list. Add `daily=true` to also get each day's rows
+  in `days[]`.
 - **When the site fails:** `available: false` with `error` and `retryAfterUtc`. A bad date or a range
   over 31 days answers 400.
+
+`GET /trading/investor-flows/coverage?from=&to=` reports what the store holds, and reads nothing from the
+site: `{ enabled, coverage, backfill }`. `coverage` counts the trading days in the range (the calendar's,
+less any found closed), how many are valid, quarantined, absent, pending and not yet read, the quarantine
+rate (quarantined ÷ days with figures), the same per year, the quarantined and absent dates, and a one-line
+`headline`. Defaults: 18 Jul 2016 to today. `backfill` is the backfill job's progress.
+
+`POST /trading/investor-flows/backfill?from=&to=` starts the backfill (`InvestorFlowBackfillRunner`) in the
+background and answers at once: `{ enabled, started, backfill }`; `started: false` means one is already
+running. Defaults: 18 Jul 2016 to today.
+
+## Backfill and coverage
+
+The backfill walks every trading day in its range, oldest first, through the same read path as the route,
+so every day is stored, checked against its neighbours and judged exactly as a live read would.
+
+- **Resumable.** A day whose verdict is final is skipped without a request, so stopping it (a restart, a
+  cancel, a failure run) and starting it again carries on where it stopped.
+- **Rate-limited:** 1 second after each day that needed a fetch, 15 seconds after a failure, and it stops
+  after 6 failures in a row. A full run from 2016 is about 2,700 trading days, about 8,100 requests to
+  the site plus one or two PSX reads per empty day.
+- **Not on a timer.** It runs only when someone posts the route. Every hosted agent running it would
+  multiply those requests against an unofficial source.
+- **It ends on the coverage report**, logged at Warning: `[InvestorFlows] Backfill complete. {headline}`.
+  The coverage is the headline because it decides whether anything calibrated on these figures needs
+  rebuilding: a quarantine or absence rate that is not negligible in a calibration window means that
+  window's figures were not what they seemed.
 
 `GET /trading/investor-flows/sector?symbol=XYZ` answers a stock's PSX sector:
 `{ enabled, available, symbol, sectorCode, sectorName }`. It exists for a view that shows how a stock's

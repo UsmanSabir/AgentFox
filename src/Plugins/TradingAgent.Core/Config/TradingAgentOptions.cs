@@ -516,6 +516,15 @@ public class TradingAgentOptions
     public string InvestorFlowsBaseUrl { get; set; } = "https://scstrade.com";
 
     /// <summary>
+    /// Days after its date that a stored FIPI/LIPI day's copy must have been fetched for the day to be SETTLED: immutable and
+    /// never fetched again. Until then a day asked for is fetched again (every 30 minutes within three days of today, every
+    /// 12 hours after) and once more as soon as it can settle, so the copy kept for good is always one taken after the revision
+    /// window. Default 7: a day's figures come out the same evening, and the one repeat measured (3 Dec 2026) was still served
+    /// twelve days later, so a longer window buys no corrections. See docs/investor-flows.md, "Settled days".
+    /// </summary>
+    public int InvestorFlowsSettledAfterDays { get; set; } = 7;
+
+    /// <summary>
     /// Also pull recent company and market headlines (Google News RSS, keyless) into the research
     /// evidence. Disable to research from PSX price data only (e.g. no outbound internet policy).
     /// </summary>

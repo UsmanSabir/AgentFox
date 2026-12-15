@@ -241,7 +241,8 @@ public sealed partial class TradingCoreEndpoints
         // NCCPL's daily investor flows (FIPI/LIPI): who bought and sold, by investor type and by sector.
         // No dates: the latest published day. `from`/`to` (yyyy-MM-dd, at most 31 days): that period's sum,
         // with each day's rows too when `daily=true`. Both list `quarantined` days, withheld because the source
-        // served another day's figures for them. End of day only; see docs/investor-flows.md.
+        // served another day's figures for them, and `absent` days, which PSX traded and the source published
+        // nothing for. Both are gaps, never zero flow. End of day only; see docs/investor-flows.md.
         trading.MapGet("/investor-flows", async (
             InvestorFlowClient flows,
             string? from,
@@ -272,8 +273,10 @@ public sealed partial class TradingCoreEndpoints
                         source = InvestorFlowClient.SourceName,
                         today = flows.Today,
                         latest = latest.Day,
-                        // Days passed over because the source repeated an earlier day's figures: gaps, never zero flow.
+                        // Days passed over because the source repeated an earlier day's figures, or published nothing for
+                        // a day PSX traded: gaps, never zero flow.
                         quarantined = latest.Quarantined,
+                        absent = latest.Absent,
                         retrievedAtUtc = DateTime.UtcNow
                     });
                 }
@@ -289,8 +292,10 @@ public sealed partial class TradingCoreEndpoints
                     period.To,
                     publishedDays = period.Days.Select(d => d.Date),
                     period.NotPublished,
-                    // Withheld days (the source repeated an earlier day's figures): in no total and in no list above.
+                    // Withheld days (the source repeated an earlier day's figures) and absent ones (PSX traded, the source
+                    // published nothing): in no total and in no list above.
                     period.Quarantined,
+                    period.Absent,
                     period.SectorTotals,
                     period.InvestorTotals,
                     days = daily == true ? period.Days : null,
@@ -313,6 +318,56 @@ public sealed partial class TradingCoreEndpoints
                 });
             }
         });
+
+        // What the stored FIPI/LIPI history holds: trading days in the range (default 18 Jul 2016 to today), how many are
+        // valid, quarantined, absent, pending or unread, and the quarantine rate by year; with the backfill's progress.
+        // Reads only the database. docs/investor-flows.md, "Coverage".
+        trading.MapGet("/investor-flows/coverage", async (
+            InvestorFlowClient flows,
+            InvestorFlowBackfillRunner backfill,
+            string? from,
+            string? to,
+            CancellationToken ct) =>
+        {
+            if (!flows.Enabled)
+                return Results.Ok(new { enabled = false });
+            if (!TryRange(from, to, out var first, out var last))
+                return Results.BadRequest(new { error = "Dates are yyyy-MM-dd." });
+            var coverage = await flows.GetCoverageAsync(first ?? InvestorFlowClient.EarliestDay, last ?? flows.Today, ct);
+            return Results.Ok(new { enabled = true, coverage, backfill = backfill.Progress });
+        });
+
+        // Starts the FIPI/LIPI backfill (by hand only: about 7,800 requests for the whole history, rate limited, resumable).
+        // Returns at once; progress and the coverage it ends with are on GET /investor-flows/coverage.
+        trading.MapPost("/investor-flows/backfill", (
+            InvestorFlowClient flows,
+            InvestorFlowBackfillRunner backfill,
+            string? from,
+            string? to) =>
+        {
+            if (!flows.Enabled)
+                return Results.Ok(new { enabled = false, started = false });
+            if (!TryRange(from, to, out var first, out var last))
+                return Results.BadRequest(new { error = "Dates are yyyy-MM-dd." });
+            var started = backfill.TryStart(first, last);
+            return Results.Ok(new { enabled = true, started, backfill = backfill.Progress });
+        });
+
+        static bool TryRange(string? from, string? to, out DateOnly? first, out DateOnly? last)
+        {
+            first = last = null;
+            if (from is not null)
+            {
+                if (!DateOnly.TryParseExact(from, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var f)) return false;
+                first = f;
+            }
+            if (to is not null)
+            {
+                if (!DateOnly.TryParseExact(to, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var t)) return false;
+                last = t;
+            }
+            return true;
+        }
 
         // A stock's PSX sector, for a view that shows how that sector traded: NCCPL publishes flows by
         // sector, never by stock. Read from the shared market watch, which is cached briefly, so asking

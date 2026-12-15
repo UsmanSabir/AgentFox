@@ -46,24 +46,27 @@ public sealed record InvestorTypeFlow(
     decimal NetPkr);
 
 /// <summary>
-/// One trading day's flows. Empty lists mean NCCPL has published nothing for that day: a day not traded, or
-/// today before the evening release. That is an answer, not a failure. A day with a <see cref="Quarantine"/> is
-/// different: the source answered with another day's figures, so its rows are withheld and it is a known gap.
+/// One day's flows. <see cref="State"/> says what the day is (<see cref="InvestorFlowDayState"/>; null for a day that is not
+/// a trading day, a future day, or one before the source's history): figures only when <see cref="InvestorFlowDayState.Valid"/>.
+/// A quarantined day carries its <see cref="Quarantine"/>; an absent day (the source published nothing for a day PSX traded)
+/// and a pending one carry no rows. None of them is zero flow, and none is ever filled in.
 /// </summary>
 public sealed record InvestorFlowDay(
     DateOnly Date,
     IReadOnlyList<SectorInvestorFlow> Sectors,
     IReadOnlyList<InvestorTypeFlow> Investors,
-    InvestorFlowQuarantine? Quarantine = null)
+    InvestorFlowQuarantine? Quarantine = null,
+    InvestorFlowDayState? State = null)
 {
     public bool Published => Quarantine is null && (Sectors.Count > 0 || Investors.Count > 0);
 }
 
 /// <summary>
-/// A period's flows: each published day, and the same rows summed over the period. <see cref="NotPublished"/>
-/// lists the trading days in the range that had nothing (today before the release, or an unannounced closure).
-/// <see cref="Quarantined"/> lists the days withheld because the source repeated an earlier day's figures; they are
-/// in neither of the other lists and in no total.
+/// A period's flows: each published day, and the same rows summed over the period. <see cref="NotPublished"/> lists the
+/// trading days in the range with nothing yet (today before the release, or a day PSX's own data could not confirm).
+/// <see cref="Quarantined"/> lists the days withheld because the source repeated an earlier day's figures, and
+/// <see cref="Absent"/> the days PSX traded and the source published nothing for. Neither of those is in another list or in
+/// any total. A day both sources left empty is a holiday and is in no list at all.
 /// </summary>
 public sealed record InvestorFlowPeriod(
     DateOnly From,
@@ -72,10 +75,13 @@ public sealed record InvestorFlowPeriod(
     IReadOnlyList<DateOnly> NotPublished,
     IReadOnlyList<SectorInvestorFlow> SectorTotals,
     IReadOnlyList<InvestorTypeFlow> InvestorTotals,
-    IReadOnlyList<InvestorFlowQuarantine> Quarantined);
+    IReadOnlyList<InvestorFlowQuarantine> Quarantined,
+    IReadOnlyList<DateOnly> Absent);
 
-/// <summary>The most recent published day (null when none in the lookback), and the withheld days passed over on the way to it.</summary>
-public sealed record InvestorFlowLatest(InvestorFlowDay? Day, IReadOnlyList<InvestorFlowQuarantine> Quarantined);
+/// <summary>
+/// The most recent published day (null when none in the lookback), and the withheld and absent days passed over on the way.
+/// </summary>
+public sealed record InvestorFlowLatest(InvestorFlowDay? Day, IReadOnlyList<InvestorFlowQuarantine> Quarantined, IReadOnlyList<DateOnly> Absent);
 
 /// <summary>
 /// NCCPL's daily investor flows (FIPI/LIPI): how much each investor type (foreign, individuals, companies, banks,
@@ -94,24 +100,35 @@ public sealed record InvestorFlowLatest(InvestorFlowDay? Day, IReadOnlyList<Inve
 /// <para>
 /// <b>Requests.</b> Always ONE day at a time (three tables: sector-wise, FIPI, LIPI), so every agent behind a
 /// hosting machine's shared cache asks the identical question and a period is the agent's own sum of its days.
-/// Days the calendar says were not traded, and future days, are answered empty without asking. At most
-/// <see cref="UpstreamConcurrency"/> requests are in flight per agent.
+/// Days the calendar says were not traded, future days and days before <see cref="EarliestDay"/> are answered empty
+/// without asking. At most <see cref="UpstreamConcurrency"/> requests are in flight per agent.
+/// </para>
+///
+/// <para>
+/// <b>Storage.</b> Every day read is kept in <see cref="IInvestorFlowStore"/> (the trading database): its three tables as
+/// served, their fingerprints, when they were fetched and its verdict. A day is <b>settled</b> once the copy stored was
+/// fetched <see cref="TradingAgentOptions.InvestorFlowsSettledAfterDays"/> days or more after the day: it is then immutable
+/// and never fetched again. An unsettled day asked for directly is fetched again after <see cref="RecentDayTtl"/> (within
+/// <see cref="RecentDays"/> of today) or <see cref="OlderDayTtl"/>, and once more as soon as it can be settled. A failure is
+/// remembered <see cref="FailureTtl"/>, so a refusing site is asked once in that window, and a stored copy is served rather
+/// than failing when a fresh one cannot be had.
 /// </para>
 ///
 /// <para>
 /// <b>A day served twice.</b> The source has answered a trading day with an earlier day's figures (3 Dec 2026 came back
 /// as 1 Dec). Every day is therefore compared with the <see cref="InvestorFlowIntegrity.LookbackTradingDays"/> trading
-/// days before it, which are read (and cached) for the purpose, and a repeat is withheld as a
+/// days before it, read from the store, and fetched only when one is not stored (or once more when it can be settled, so the
+/// verdict can become final). A repeat is withheld as a
 /// <see cref="InvestorFlowQuarantine"/>: no rows, in no sum, reported as a gap. An earlier day that cannot be read is
-/// left out of the comparison rather than failing the day; it is asked again after its failure expires.
+/// left out of the comparison rather than failing the day, and the verdict stays open until it can be.
 /// </para>
 ///
 /// <para>
-/// <b>Retention.</b> Memory only, one entry per day, at most <see cref="MaxCachedDays"/>. A day within
-/// <see cref="RecentDays"/> of today is kept <see cref="RecentDayTtl"/> (it may still be published or
-/// corrected); an older day <see cref="SettledDayTtl"/>. A failure is remembered <see cref="FailureTtl"/>, so a
-/// refusing site is asked once in that window. Expired entries are swept on every new entry and the oldest are
-/// dropped past the cap; a restart drops all of it.
+/// <b>An empty day.</b> When the source publishes nothing for a past trading day, PSX's own market data for that date says
+/// which it was: rows there make it <see cref="InvestorFlowDayState.Absent"/> (PSX traded; 1 Sep 2016 is one), none (asked
+/// twice, since the portal has answered empty under load) make it <see cref="InvestorFlowDayState.Closed"/>, a holiday the
+/// calendar did not know. An unreadable PSX leaves it <see cref="InvestorFlowDayState.Pending"/>. Today is pending until
+/// its evening release.
 /// </para>
 /// </summary>
 public sealed class InvestorFlowClient
@@ -119,13 +136,17 @@ public sealed class InvestorFlowClient
     /// <summary>Shown beside every figure: whose numbers these are and who served them.</summary>
     public const string SourceName = "NCCPL FIPI/LIPI, as republished by SCS Trade (scstrade.com)";
 
+    /// <summary>The first date the source answers with figures (measured 2026-12-15; every date probed before it is empty).</summary>
+    public static readonly DateOnly EarliestDay = new(2016, 7, 18);
+
     internal const int MaxPeriodDays = 31;
-    internal const int MaxCachedDays = 400;
     internal const int RecentDays = 3;
     internal const int UpstreamConcurrency = 2;
     internal const int LatestLookbackDays = 10;
+    /// <summary>A bound on remembered failures, so a long outage during a backfill cannot grow the set without limit.</summary>
+    internal const int MaxRememberedFailures = 400;
     internal static readonly TimeSpan RecentDayTtl = TimeSpan.FromMinutes(30);
-    internal static readonly TimeSpan SettledDayTtl = TimeSpan.FromHours(12);
+    internal static readonly TimeSpan OlderDayTtl = TimeSpan.FromHours(12);
     internal static readonly TimeSpan FailureTtl = TimeSpan.FromMinutes(5);
 
     internal const string SectorMethod = "loadfipisector";
@@ -137,14 +158,20 @@ public sealed class InvestorFlowClient
     private readonly ILogger<InvestorFlowClient> _logger;
     private readonly HttpClient _http;
     private readonly TimeProvider _clock;
+    private readonly IInvestorFlowStore _store;
+    private readonly Func<DateOnly, CancellationToken, Task<bool?>> _psxTraded;
     private readonly SemaphoreSlim _upstream = new(UpstreamConcurrency);
-    private readonly ConcurrentDictionary<DateOnly, DayEntry> _days = new();
+    private readonly ConcurrentDictionary<DateOnly, Lazy<Task<StoredFlowDay>>> _inFlight = new();
+    private readonly ConcurrentDictionary<DateOnly, DateTime> _failedUntil = new();
 
     public InvestorFlowClient(
         IOptions<TradingAgentOptions> options,
         IMarketCalendar calendar,
-        ILogger<InvestorFlowClient> logger)
-        : this(options, calendar, logger, HttpResilienceFactory.Create(TimeSpan.FromSeconds(25)), TimeProvider.System)
+        ILogger<InvestorFlowClient> logger,
+        IInvestorFlowStore store,
+        PsxDataClient psx)
+        : this(options, calendar, logger, HttpResilienceFactory.Create(TimeSpan.FromSeconds(25)), TimeProvider.System,
+            store, (day, ct) => PsxTradedAsync(psx, day, ct))
     {
     }
 
@@ -153,13 +180,17 @@ public sealed class InvestorFlowClient
         IMarketCalendar calendar,
         ILogger<InvestorFlowClient> logger,
         HttpClient http,
-        TimeProvider clock)
+        TimeProvider clock,
+        IInvestorFlowStore? store = null,
+        Func<DateOnly, CancellationToken, Task<bool?>>? psxTraded = null)
     {
         _options = options;
         _calendar = calendar;
         _logger = logger;
         _http = http;
         _clock = clock;
+        _store = store ?? new InMemoryInvestorFlowStore();
+        _psxTraded = psxTraded ?? ((_, _) => Task.FromResult<bool?>(null));
         // Same honest identity as the PSX portal client; some front ends refuse a request with no UA.
         if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
             _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (compatible; AgentFox-TradingResearch/1.0)");
@@ -170,34 +201,42 @@ public sealed class InvestorFlowClient
     /// <summary>The exchange's calendar date now.</summary>
     public DateOnly Today => PsxTime.Today(_clock.GetUtcNow().UtcDateTime);
 
+    /// <summary>Days a stored copy must have been fetched after its date to be settled (immutable).</summary>
+    public int SettledAfterDays => Math.Max(1, _options.Value.InvestorFlowsSettledAfterDays);
+
+    /// <summary>Whether the calendar counts <paramref name="day"/> and the source can have figures for it.</summary>
+    public bool IsSourceTradingDay(DateOnly day) => day >= EarliestDay && day <= Today && _calendar.IsTradingDay(day);
+
     /// <summary>
-    /// One day's flows. Empty (not published) for a day not traded, a future day, or today before the release; withheld
-    /// (<see cref="InvestorFlowDay.Quarantine"/>) when the source repeated an earlier day's figures for it.
+    /// One day's flows. Empty for a day not traded, a future day or one before <see cref="EarliestDay"/>; otherwise judged:
+    /// valid, withheld (<see cref="InvestorFlowDay.Quarantine"/>), absent or pending, as <see cref="InvestorFlowDay.State"/> says.
     /// </summary>
     public async Task<InvestorFlowDay> GetDayAsync(DateOnly day, CancellationToken ct = default)
     {
         EnsureEnabled();
-        if (day > Today || !_calendar.IsTradingDay(day)) return Empty(day);
-        var raws = await ReadWithLookbackAsync([day], ct);
-        return Judge(day, raws);
+        if (!IsSourceTradingDay(day)) return Empty(day);
+        var read = await ReadAsync([day], ct);
+        return read.Days[day];
     }
 
     /// <summary>
     /// The most recent published day, looking back at most <see cref="LatestLookbackDays"/> calendar days from
-    /// today (null when none of them has anything), and any withheld day passed over on the way.
+    /// today (null when none of them has anything), and any withheld or absent day passed over on the way.
     /// </summary>
     public async Task<InvestorFlowLatest> GetLatestAsync(CancellationToken ct = default)
     {
         EnsureEnabled();
         var today = Today;
         var skipped = new List<InvestorFlowQuarantine>();
+        var absent = new List<DateOnly>();
         for (var back = 0; back < LatestLookbackDays; back++)
         {
             var day = await GetDayAsync(today.AddDays(-back), ct);
-            if (day.Published) return new InvestorFlowLatest(day, skipped);
+            if (day.Published) return new InvestorFlowLatest(day, skipped, absent);
             if (day.Quarantine is { } q) skipped.Add(q);
+            if (day.State == InvestorFlowDayState.Absent) absent.Add(day.Date);
         }
-        return new InvestorFlowLatest(null, skipped);
+        return new InvestorFlowLatest(null, skipped, absent);
     }
 
     /// <summary>
@@ -211,73 +250,194 @@ public sealed class InvestorFlowClient
         if (to.DayNumber - from.DayNumber + 1 > MaxPeriodDays)
             throw new ArgumentException($"A period is at most {MaxPeriodDays} days.");
 
-        var last = to > Today ? Today : to;
         var dates = new List<DateOnly>();
-        for (var d = from; d <= last; d = d.AddDays(1))
-            if (_calendar.IsTradingDay(d)) dates.Add(d);
+        for (var d = from; d <= to; d = d.AddDays(1))
+            if (IsSourceTradingDay(d)) dates.Add(d);
 
-        var raws = await ReadWithLookbackAsync(dates, ct);
-        var days = dates.Select(d => Judge(d, raws)).ToList();
+        var read = await ReadAsync(dates, ct);
+        var days = dates.Select(d => read.Days[d]).ToList();
         var published = days.Where(d => d.Published).ToList();
         return new InvestorFlowPeriod(
             from, to,
             published,
-            days.Where(d => !d.Published && d.Quarantine is null).Select(d => d.Date).ToList(),
+            days.Where(d => d.State == InvestorFlowDayState.Pending).Select(d => d.Date).ToList(),
             SumSectors(published),
             SumInvestors(published),
-            days.Where(d => d.Quarantine is not null).Select(d => d.Quarantine!).ToList());
+            days.Where(d => d.Quarantine is not null).Select(d => d.Quarantine!).ToList(),
+            days.Where(d => d.State == InvestorFlowDayState.Absent).Select(d => d.Date).ToList());
     }
 
-    // ── a day served twice ──────────────────────────────────────────────────
+    /// <summary>
+    /// One step of the backfill (<see cref="InvestorFlowBackfillRunner"/>): reads and judges <paramref name="day"/> exactly as a
+    /// reader would, fetching only what the store does not hold settled. Says what it is now and whether anything was fetched.
+    /// </summary>
+    public async Task<(InvestorFlowDayState? State, int Fetched)> BackfillDayAsync(DateOnly day, CancellationToken ct = default)
+    {
+        EnsureEnabled();
+        if (!IsSourceTradingDay(day)) return (null, 0);
+        var read = await ReadAsync([day], ct);
+        return (read.Days[day].State, read.Fetched);
+    }
+
+    /// <summary>How much of the range the store holds, and what (<see cref="InvestorFlowCoverage"/>). Reads only the store.</summary>
+    public async Task<InvestorFlowCoverage> GetCoverageAsync(DateOnly from, DateOnly to, CancellationToken ct = default)
+    {
+        var last = to > Today ? Today : to;
+        var first = from < EarliestDay ? EarliestDay : from;
+        var days = new List<DateOnly>();
+        for (var d = first; d <= last; d = d.AddDays(1))
+            if (_calendar.IsTradingDay(d)) days.Add(d);
+        var verdicts = days.Count == 0
+            ? new Dictionary<DateOnly, InvestorFlowVerdict>()
+            : await _store.GetInvestorFlowVerdictsAsync(first, last, ct);
+        return InvestorFlowCoverage.Count(first, last, days, verdicts);
+    }
+
+    // ── reading through the store ───────────────────────────────────────────
+
+    private sealed record ReadResult(IReadOnlyDictionary<DateOnly, InvestorFlowDay> Days, int Fetched);
 
     /// <summary>The trading days a day is compared with: up to <see cref="InvestorFlowIntegrity.LookbackTradingDays"/>, newest first.</summary>
     internal IReadOnlyList<DateOnly> EarlierTradingDays(DateOnly day)
     {
         var list = new List<DateOnly>();
         for (var d = day.AddDays(-1);
-             list.Count < InvestorFlowIntegrity.LookbackTradingDays && d.DayNumber >= day.DayNumber - InvestorFlowIntegrity.LookbackCalendarDays;
+             list.Count < InvestorFlowIntegrity.LookbackTradingDays
+             && d.DayNumber >= day.DayNumber - InvestorFlowIntegrity.LookbackCalendarDays
+             && d >= EarliestDay;
              d = d.AddDays(-1))
             if (_calendar.IsTradingDay(d)) list.Add(d);
         return list;
     }
 
     /// <summary>
-    /// The raw answers for <paramref name="days"/> (a failure there throws, as before) and for the earlier days they are
-    /// compared with (a failure there leaves that day out: it weakens one comparison, it does not withhold figures).
+    /// Reads <paramref name="days"/> and the earlier days they are compared with: from the store, fetching a day asked for when
+    /// it is missing or due again (a failure there throws unless a stored copy can be served), and an earlier day only when it
+    /// is missing or can now be settled (a failure there leaves it as it was). Then judges each day asked for and records its
+    /// verdict.
     /// </summary>
-    private async Task<Dictionary<DateOnly, RawDay?>> ReadWithLookbackAsync(IReadOnlyList<DateOnly> days, CancellationToken ct)
+    private async Task<ReadResult> ReadAsync(IReadOnlyList<DateOnly> days, CancellationToken ct)
     {
+        if (days.Count == 0) return new ReadResult(new Dictionary<DateOnly, InvestorFlowDay>(), 0);
         var wanted = days.ToHashSet();
         var lookback = days.SelectMany(EarlierTradingDays).Where(d => !wanted.Contains(d)).Distinct().ToList();
+        var span = days.Concat(lookback).ToList();
+        var stored = new Dictionary<DateOnly, StoredFlowDay>(await _store.GetInvestorFlowDaysAsync(span.Min(), span.Max(), ct));
+        var now = _clock.GetUtcNow().UtcDateTime;
 
-        var main = days.Select(async d => (d, raw: (RawDay?)await CachedRawAsync(d, ct))).ToList();
-        var extra = lookback.Select(async d =>
+        var main = days.Where(d => IsDue(d, stored.GetValueOrDefault(d), now)).Select(async d =>
         {
-            try { return (d, raw: (RawDay?)await CachedRawAsync(d, ct)); }
-            catch (InvestorFlowUnavailableException) { return (d, raw: (RawDay?)null); }
+            try { return (d, day: (StoredFlowDay?)await FetchAsync(d, ct)); }
+            catch (InvestorFlowUnavailableException) when (stored.ContainsKey(d)) { return (d, day: (StoredFlowDay?)null); }
+        }).ToList();
+        // An earlier day is fetched only when it is missing, or stored unsettled and now settleable: the comparison does not need
+        // a fresh copy, but a verdict can only become final against settled ones.
+        var extra = lookback.Where(d => stored.GetValueOrDefault(d) is not { } e
+                                        || (!e.Settled && InvestorFlowSettlement.IsSettled(d, now, SettledAfterDays))).Select(async d =>
+        {
+            try { return (d, day: (StoredFlowDay?)await FetchAsync(d, ct)); }
+            catch (InvestorFlowUnavailableException) { return (d, day: (StoredFlowDay?)null); }
         }).ToList();
 
-        var all = await Task.WhenAll(main.Concat(extra));
-        return all.ToDictionary(x => x.d, x => x.raw);
+        var fetched = 0;
+        // A lookback day that was stored and could not be refreshed keeps its stored copy (day is null and nothing is replaced).
+        foreach (var (d, day) in await Task.WhenAll(main.Concat(extra)))
+        {
+            if (day is null) continue;
+            stored[d] = day;
+            fetched++;
+        }
+
+        var judged = new Dictionary<DateOnly, InvestorFlowDay>();
+        foreach (var d in days.OrderBy(d => d))
+            judged[d] = await JudgeAsync(d, stored, ct);
+        return new ReadResult(judged, fetched);
     }
 
-    /// <summary>One day as served: its rows, or nothing, or withheld when it repeats one of the days before it.</summary>
-    private InvestorFlowDay Judge(DateOnly day, IReadOnlyDictionary<DateOnly, RawDay?> raws)
+    /// <summary>Whether a day asked for must be fetched now: never stored, or unsettled and either stale or now settleable.</summary>
+    private bool IsDue(DateOnly day, StoredFlowDay? stored, DateTime now)
     {
-        if (raws[day] is not { } raw || !raw.HasRows) return Empty(day);
-        var earlier = EarlierTradingDays(day)
-            .Select(d => raws.TryGetValue(d, out var r) ? r : null)
-            .Where(r => r is { HasRows: true })
-            .Select(r => (r!.Date, r.Tables));
-        var quarantine = InvestorFlowIntegrity.Check(day, raw.Tables, earlier);
-        if (quarantine is null) return new InvestorFlowDay(day, raw.Sectors, raw.Investors);
-
-        // Once per cached answer: every read re-judges the day, and the log should not repeat itself on each one.
-        if (_days.TryGetValue(day, out var entry) && Interlocked.Exchange(ref entry.Warned, 1) == 0)
-            _logger.LogWarning("[InvestorFlows] {Day:yyyy-MM-dd} withheld: the source served {RepeatOf:yyyy-MM-dd}'s figures for it ({Evidence}).",
-                day, quarantine.RepeatOf, string.Join("; ", quarantine.Evidence));
-        return new InvestorFlowDay(day, [], [], quarantine);
+        if (stored is null) return true;
+        if (stored.Settled) return false;
+        if (InvestorFlowSettlement.IsSettled(day, now, SettledAfterDays)) return true;
+        var ttl = day.DayNumber >= Today.DayNumber - RecentDays ? RecentDayTtl : OlderDayTtl;
+        return now - stored.FetchedUtc >= ttl;
     }
+
+    /// <summary>
+    /// What a stored day is, from its tables and the earlier days': a final verdict as recorded, otherwise judged now and
+    /// recorded when it changed.
+    /// </summary>
+    private async Task<InvestorFlowDay> JudgeAsync(DateOnly day, IReadOnlyDictionary<DateOnly, StoredFlowDay> stored, CancellationToken ct)
+    {
+        var s = stored[day];
+        if (s.Verdict is { Final: true } final) return ToDay(s, final);
+
+        InvestorFlowVerdict verdict;
+        var now = _clock.GetUtcNow().UtcDateTime;
+        if (!s.HasRows)
+        {
+            // Today's figures come out this evening: an empty answer today says nothing yet about whether it will have any.
+            var psx = day >= Today ? null : s.PsxTraded ?? await _psxTraded(day, ct);
+            var state = psx switch
+            {
+                true => InvestorFlowDayState.Absent,
+                false => InvestorFlowDayState.Closed,
+                null => InvestorFlowDayState.Pending
+            };
+            verdict = new InvestorFlowVerdict(state, null, [], [], psx, now, s.Settled && psx is not null);
+        }
+        else
+        {
+            var earlierDays = EarlierTradingDays(day);
+            var earlier = earlierDays
+                .Select(d => stored.GetValueOrDefault(d))
+                .Where(e => e is { HasRows: true })
+                .Select(e => (e!.Date, (IReadOnlyList<TableFingerprint>)Fingerprints(e)));
+            var quarantine = InvestorFlowIntegrity.Check(day, Fingerprints(s), earlier);
+            // Final only when nothing the comparison rested on can still change or was missing.
+            var complete = s.Settled && earlierDays.All(d => stored.TryGetValue(d, out var e) && e.Settled);
+            verdict = quarantine is null
+                ? new InvestorFlowVerdict(InvestorFlowDayState.Valid, null, [], [], null, now, complete)
+                : new InvestorFlowVerdict(InvestorFlowDayState.Quarantined, quarantine.RepeatOf, quarantine.Evidence,
+                    quarantine.Checks ?? [], null, now, complete);
+        }
+
+        if (!SameVerdict(s.Verdict, verdict))
+        {
+            await _store.SaveInvestorFlowVerdictAsync(day, verdict, ct);
+            // Logged on the change, not on every read that re-judges an open verdict.
+            if (verdict.State == InvestorFlowDayState.Quarantined && s.Verdict?.State != InvestorFlowDayState.Quarantined)
+                _logger.LogWarning("[InvestorFlows] {Day:yyyy-MM-dd} withheld: the source served {RepeatOf:yyyy-MM-dd}'s figures for it ({Evidence}).",
+                    day, verdict.RepeatOf, string.Join("; ", verdict.Evidence));
+        }
+        return ToDay(s, verdict);
+    }
+
+    private static bool SameVerdict(InvestorFlowVerdict? a, InvestorFlowVerdict b) =>
+        a is not null && a.State == b.State && a.RepeatOf == b.RepeatOf && a.Final == b.Final && a.PsxTraded == b.PsxTraded
+        && a.Checks.SequenceEqual(b.Checks);
+
+    /// <summary>A judged day as readers see it: rows only when valid, and never a filled-in zero.</summary>
+    private static InvestorFlowDay ToDay(StoredFlowDay s, InvestorFlowVerdict v)
+    {
+        if (v.State != InvestorFlowDayState.Valid)
+        {
+            var q = v.State == InvestorFlowDayState.Quarantined
+                ? new InvestorFlowQuarantine(s.Date, v.RepeatOf ?? s.Date, v.Evidence, v.Checks)
+                : null;
+            return new InvestorFlowDay(s.Date, [], [], q, v.State);
+        }
+        var tables = s.Tables.ToDictionary(t => t.Endpoint);
+        var sectors = tables.TryGetValue(SectorMethod, out var sec) ? ParseSectorRows(ListOf(sec.RowsJson)) : [];
+        var investors = (tables.TryGetValue(ForeignMethod, out var f) ? ParseInvestorRows(ListOf(f.RowsJson), InvestorSide.Foreign) : [])
+            .Concat(tables.TryGetValue(LocalMethod, out var l) ? ParseInvestorRows(ListOf(l.RowsJson), InvestorSide.Local) : [])
+            .ToList();
+        return new InvestorFlowDay(s.Date, sectors, investors, null, v.State);
+    }
+
+    private static List<TableFingerprint> Fingerprints(StoredFlowDay day) =>
+        day.Tables.Select(t => new TableFingerprint(t.Endpoint, t.Rows, t.ContentHash, t.NetByType)).ToList();
 
     // ── sums ────────────────────────────────────────────────────────────────
 
@@ -301,108 +461,112 @@ public sealed class InvestorFlowClient
                 g.Sum(r => r.NetPkr)))
             .ToList();
 
-    // ── cache ───────────────────────────────────────────────────────────────
+    // ── fetching ────────────────────────────────────────────────────────────
 
-    /// <summary>One day exactly as the source answered it: parsed rows and each table's fingerprint, not yet judged.</summary>
-    internal sealed record RawDay(
-        DateOnly Date,
-        IReadOnlyList<SectorInvestorFlow> Sectors,
-        IReadOnlyList<InvestorTypeFlow> Investors,
-        IReadOnlyList<TableFingerprint> Tables)
-    {
-        public bool HasRows => Sectors.Count > 0 || Investors.Count > 0;
-    }
-
-    private sealed class DayEntry(DateTime createdUtc)
-    {
-        public DateTime CreatedUtc { get; } = createdUtc;
-        /// <summary>Unset (max) while the request is in flight, so concurrent callers share it.</summary>
-        public DateTime ExpiresUtc = DateTime.MaxValue;
-        public Lazy<Task<RawDay>> Fetch = null!;
-        /// <summary>1 once this answer's quarantine has been logged.</summary>
-        public int Warned;
-    }
-
-    private async Task<RawDay> CachedRawAsync(DateOnly day, CancellationToken ct)
+    /// <summary>
+    /// Fetches one day and stores it. Concurrent callers share one request; a failure is remembered <see cref="FailureTtl"/>
+    /// and rethrown to everyone asking in that window.
+    /// </summary>
+    private async Task<StoredFlowDay> FetchAsync(DateOnly day, CancellationToken ct)
     {
         var now = _clock.GetUtcNow().UtcDateTime;
-        var created = false;
-        var entry = _days.AddOrUpdate(day,
-            _ => { created = true; return NewEntry(day, now); },
-            (_, old) =>
-            {
-                if (old.ExpiresUtc > now) return old;
-                created = true;
-                return NewEntry(day, now);
-            });
-        if (created) Trim(now);
+        if (_failedUntil.TryGetValue(day, out var until))
+        {
+            if (until > now) throw new InvestorFlowUnavailableException(day, until, new InvalidOperationException("The last attempt failed."));
+            _failedUntil.TryRemove(new KeyValuePair<DateOnly, DateTime>(day, until));
+        }
 
-        // A remembered failure rethrows the same InvestorFlowUnavailableException, logged once by its owner.
-        return await entry.Fetch.Value.WaitAsync(ct);
+        var lazy = _inFlight.GetOrAdd(day, d => new Lazy<Task<StoredFlowDay>>(() => FetchAndStoreAsync(d)));
+        return await lazy.Value.WaitAsync(ct);
     }
 
-    private DayEntry NewEntry(DateOnly day, DateTime now)
-    {
-        var entry = new DayEntry(now);
-        entry.Fetch = new Lazy<Task<RawDay>>(() => FetchAndStampAsync(entry, day));
-        return entry;
-    }
-
-    private async Task<RawDay> FetchAndStampAsync(DayEntry entry, DateOnly day)
+    /// <summary>The shared request for one day; it leaves the in-flight set itself, whoever stopped waiting for it.</summary>
+    private async Task<StoredFlowDay> FetchAndStoreAsync(DateOnly day)
     {
         try
         {
+            return await FetchAndStoreCoreAsync(day);
+        }
+        finally
+        {
+            _inFlight.TryRemove(day, out _);
+        }
+    }
+
+    private async Task<StoredFlowDay> FetchAndStoreCoreAsync(DateOnly day)
+    {
+        await Task.Yield(); // never complete inside GetOrAdd's caller before the entry is visible to the next one
+        IReadOnlyList<StoredFlowTable> tables;
+        try
+        {
             // Not the caller's token: other callers share this request, and one leaving must not cancel theirs.
-            var result = await FetchDayAsync(day, CancellationToken.None);
-            var ttl = day.DayNumber >= Today.DayNumber - RecentDays ? RecentDayTtl : SettledDayTtl;
-            entry.ExpiresUtc = _clock.GetUtcNow().UtcDateTime + ttl;
-            return result;
+            tables = await FetchTablesAsync(day, CancellationToken.None);
         }
         catch (Exception ex)
         {
-            entry.ExpiresUtc = _clock.GetUtcNow().UtcDateTime + FailureTtl;
+            var until = _clock.GetUtcNow().UtcDateTime + FailureTtl;
+            RememberFailure(day, until);
             _logger.LogWarning("[InvestorFlows] {Day:yyyy-MM-dd} could not be read from {Base}: {Error}",
                 day, _options.Value.InvestorFlowsBaseUrl, ex.Message);
-            throw new InvestorFlowUnavailableException(day, entry.ExpiresUtc, ex);
+            throw new InvestorFlowUnavailableException(day, until, ex);
         }
+
+        var fetchedUtc = _clock.GetUtcNow().UtcDateTime;
+        var settled = InvestorFlowSettlement.IsSettled(day, fetchedUtc, SettledAfterDays);
+        if (await _store.SaveInvestorFlowTablesAsync(day, fetchedUtc, settled, tables))
+        {
+            var kept = await _store.GetInvestorFlowDaysAsync(day, day);
+            return kept.TryGetValue(day, out var saved) ? saved : new StoredFlowDay(day, fetchedUtc, settled, tables, null);
+        }
+        // Settled meanwhile (another reader stored it): the stored copy is the one that counts.
+        return (await _store.GetInvestorFlowDaysAsync(day, day))[day];
     }
 
-    private void Trim(DateTime now)
+    private void RememberFailure(DateOnly day, DateTime until)
     {
-        foreach (var (key, value) in _days)
-            if (value.ExpiresUtc <= now) _days.TryRemove(new KeyValuePair<DateOnly, DayEntry>(key, value));
-        var excess = _days.Count - MaxCachedDays;
-        if (excess <= 0) return;
-        foreach (var (key, value) in _days.OrderBy(e => e.Value.CreatedUtc).Take(excess).ToList())
-            _days.TryRemove(new KeyValuePair<DateOnly, DayEntry>(key, value));
+        _failedUntil[day] = until;
+        if (_failedUntil.Count <= MaxRememberedFailures) return;
+        var now = _clock.GetUtcNow().UtcDateTime;
+        foreach (var (d, u) in _failedUntil)
+            if (u <= now) _failedUntil.TryRemove(new KeyValuePair<DateOnly, DateTime>(d, u));
+        foreach (var (d, u) in _failedUntil.OrderBy(e => e.Value).Take(Math.Max(0, _failedUntil.Count - MaxRememberedFailures)).ToList())
+            _failedUntil.TryRemove(new KeyValuePair<DateOnly, DateTime>(d, u));
     }
 
-    // ── fetch and parse ─────────────────────────────────────────────────────
-
-    private async Task<RawDay> FetchDayAsync(DateOnly day, CancellationToken ct)
+    private async Task<IReadOnlyList<StoredFlowTable>> FetchTablesAsync(DateOnly day, CancellationToken ct)
     {
         var sectorTask = PostAsync(SectorMethod, day, ct);
         var foreignTask = PostAsync(ForeignMethod, day, ct);
         var localTask = PostAsync(LocalMethod, day, ct);
         await Task.WhenAll(sectorTask, foreignTask, localTask);
-        return ParseDay(day, sectorTask.Result, foreignTask.Result, localTask.Result);
+        return TablesOf(sectorTask.Result, foreignTask.Result, localTask.Result);
     }
 
-    /// <summary>The three answers for one day, parsed and fingerprinted. Throws on a changed site, as each parser does.</summary>
-    internal static RawDay ParseDay(DateOnly day, string sectorJson, string foreignJson, string localJson)
+    /// <summary>
+    /// The three answers for one day as stored tables: each <c>d</c> list as served, with its fingerprint. Every row is parsed
+    /// first, so a changed site throws here, before anything is stored.
+    /// </summary>
+    internal static IReadOnlyList<StoredFlowTable> TablesOf(string sectorJson, string foreignJson, string localJson)
     {
         var sector = Rows(sectorJson);
         var foreign = Rows(foreignJson);
         var local = Rows(localJson);
-        var investors = ParseInvestorRows(foreign, InvestorSide.Foreign)
-            .Concat(ParseInvestorRows(local, InvestorSide.Local))
-            .ToList();
-        return new RawDay(day, ParseSectorRows(sector), investors,
+        _ = ParseSectorRows(sector);
+        _ = ParseInvestorRows(foreign, InvestorSide.Foreign);
+        _ = ParseInvestorRows(local, InvestorSide.Local);
+        return
         [
-            InvestorFlowIntegrity.Fingerprint(SectorMethod, sector, "FLTypeNew", "FLNetValueUSD"),
-            InvestorFlowIntegrity.Fingerprint(ForeignMethod, foreign, "FLType", "NetValue"),
-            InvestorFlowIntegrity.Fingerprint(LocalMethod, local, "FLType", "NetValue")
-        ]);
+            Table(SectorMethod, sector, "FLTypeNew", "FLNetValueUSD"),
+            Table(ForeignMethod, foreign, "FLType", "NetValue"),
+            Table(LocalMethod, local, "FLType", "NetValue")
+        ];
+    }
+
+    private static StoredFlowTable Table(string endpoint, List<JsonElement> rows, string typeField, string netField)
+    {
+        var print = InvestorFlowIntegrity.Fingerprint(endpoint, rows, typeField, netField);
+        var json = JsonSerializer.Serialize(rows);
+        return new StoredFlowTable(endpoint, json, print.Rows, print.ContentHash, print.NetByType);
     }
 
     private async Task<string> PostAsync(string method, DateOnly day, CancellationToken ct)
@@ -425,6 +589,26 @@ public sealed class InvestorFlowClient
         }
     }
 
+    /// <summary>
+    /// Whether PSX traded on <paramref name="day"/>, from its own settled market data: true with rows, false when it answers
+    /// empty twice (the portal has answered empty under load, so one empty answer is not trusted), null when unreadable.
+    /// </summary>
+    private static async Task<bool?> PsxTradedAsync(PsxDataClient psx, DateOnly day, CancellationToken ct)
+    {
+        try
+        {
+            if ((await psx.FetchMarketDayUncachedAsync(day, ct)).Count > 0) return true;
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            return (await psx.FetchMarketDayUncachedAsync(day, ct)).Count > 0;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    // ── parsing ─────────────────────────────────────────────────────────────
+
     /// <summary>Rows of an ASP.NET page method's answer, <c>{"d":[…]}</c>. Anything else is a changed site.</summary>
     private static List<JsonElement> Rows(string json)
     {
@@ -434,6 +618,13 @@ public sealed class InvestorFlowClient
             || d.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("The answer is not the expected {\"d\":[...]} list.");
         return d.EnumerateArray().Select(e => e.Clone()).ToList();
+    }
+
+    /// <summary>A stored <c>d</c> list back into rows.</summary>
+    private static List<JsonElement> ListOf(string rowsJson)
+    {
+        using var doc = JsonDocument.Parse(rowsJson);
+        return doc.RootElement.EnumerateArray().Select(e => e.Clone()).ToList();
     }
 
     internal static IReadOnlyList<SectorInvestorFlow> ParseSectorRows(string json) => ParseSectorRows(Rows(json));
