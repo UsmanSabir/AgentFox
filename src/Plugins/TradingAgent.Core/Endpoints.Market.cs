@@ -240,7 +240,8 @@ public sealed partial class TradingCoreEndpoints
 
         // NCCPL's daily investor flows (FIPI/LIPI): who bought and sold, by investor type and by sector.
         // No dates: the latest published day. `from`/`to` (yyyy-MM-dd, at most 31 days): that period's sum,
-        // with each day's rows too when `daily=true`. End of day only; see docs/investor-flows.md.
+        // with each day's rows too when `daily=true`. Both list `quarantined` days, withheld because the source
+        // served another day's figures for them. End of day only; see docs/investor-flows.md.
         trading.MapGet("/investor-flows", async (
             InvestorFlowClient flows,
             string? from,
@@ -267,10 +268,12 @@ public sealed partial class TradingCoreEndpoints
                     return Results.Ok(new
                     {
                         enabled = true,
-                        available = latest is not null,
+                        available = latest.Day is not null,
                         source = InvestorFlowClient.SourceName,
                         today = flows.Today,
-                        latest,
+                        latest = latest.Day,
+                        // Days passed over because the source repeated an earlier day's figures: gaps, never zero flow.
+                        quarantined = latest.Quarantined,
                         retrievedAtUtc = DateTime.UtcNow
                     });
                 }
@@ -286,6 +289,8 @@ public sealed partial class TradingCoreEndpoints
                     period.To,
                     publishedDays = period.Days.Select(d => d.Date),
                     period.NotPublished,
+                    // Withheld days (the source repeated an earlier day's figures): in no total and in no list above.
+                    period.Quarantined,
                     period.SectorTotals,
                     period.InvestorTotals,
                     days = daily == true ? period.Days : null,
