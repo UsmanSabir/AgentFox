@@ -270,6 +270,85 @@ only 18 Jul 2016, and 19 Jul 2016 for a lag of 2, could have been missed.
 **Final verdicts:** 2,545 of 2,578. The rest are the 28 days that compare with an unread day (up to ten after each),
 whose comparison is incomplete until it is read, the four days not yet settled, and today.
 
+## Alternate source: the broker's research service (measured 2026-12-15, not wired)
+
+The broker research dashboard (CapitalStake, the same site behind the chart's daily bars and the Dividends tab) serves
+the same NCCPL tables. Measured on AHL (`ahl.capitalstake.com`) on 2026-12-15 at about 12:30 PKT. Nothing reads it
+yet. This section is here so a switch can start from measurements, not from a guess.
+
+### The request
+
+`POST https://{house research host}/api/v3/portfolio-investments?type={foreign|local}&…`, with an empty body and
+`X-Requested-With: XMLHttpRequest`. It uses the same sign-in as every other `/api/v3` call
+([ahl-analytics-api.md](ahl-analytics-api.md), "The authentication chain"): the `Bearer` access token **and** the
+`laravel_session` cookie. Either one alone answers `401 Unauthenticated`.
+
+**It must be a POST.** A GET answers `200 {"response":"success","message":"No data found","data":null}`. That is
+why ahl-analytics-api.md recorded this endpoint as "not provisioned" in August 2026.
+
+| Query | Answer |
+| --- | --- |
+| `date=yyyy-MM-dd` | **That day's raw rows** (below). One day only: a `period` beside it is ignored. A day with nothing (Sunday 2026-12-13, and 2026-12-15 before NCCPL's evening release) is `{"status":"ok","message":"","data":[]}` |
+| `period=1d` | the latest published day, summed |
+| `period=10d` | the last 10 trading days, one entry each, summed |
+| `period=3m` | 14 weekly entries, labelled like `"Dec 13 - Dec 19"` |
+| `period=1y` | 13 monthly entries, labelled like `"Dec 2026"` |
+| `period=` `5d` `7d` `15d` `20d` `30d` `1m` `6m` `ytd` `60d` `90d` | `{"status":"error","message":"invalid_type"}` |
+| no `period` and no `date`, or `from`/`to` | `500 Server Error` |
+| `type=all` | the local rows only, the same answer as `type=local` |
+
+**The raw form (`date=`)** is a flat list in `data`, one row for each investor type × sector × market:
+
+```
+{"date":"2026-12-10","market":"REG","client":"FOREIGN CORPORATES","sector":"All other Sectors",
+ "sector_code":"S1111","buy_vol":2746924,"buy_val":52409454,"sell_vol":-368818,"sell_val":-72730395,
+ "net_vol":…,"net_val":…,"usd":…,"is_foreign":true}
+```
+
+- Values are in **PKR** and volumes in **shares**. Sells are negative. `net_* = buy_* + sell_*` exactly, on all 165
+  rows of 2026-12-10.
+- `usd` is the net only, in whole US dollars at the day's rate (276.002 PKR on 2026-12-10). The rows carry no US$
+  buy or sell figures.
+- `client` gives the three foreign types separately (Foreign Corporates, Foreign Individual, Overseas Pakistani).
+  SCS's sector table merges them into one `FIPI` line. `is_foreign` marks them. There are 8 local types, the same
+  as SCS.
+- `sector` uses the same 11 names as SCS, without the " (mn$)" suffix. `sector_code` is **NCCPL's** code
+  (`S0005` Cement, `S0026` Commercial Banks, `S1111` All other Sectors). It is not PSX's code (`0804` is Cement
+  there), so a stock is still matched to its NCCPL sector by name.
+- `market` is `REG`, `FUT`, `GEM`, `NDM` or `BNB`. It is **empty** on older days (2022-06-01 and 2020-06-01, where
+  2024-06-03 has it). The history goes back to at least 2020-06-01.
+
+**The summed form (`period=`)** is `{date, vol, val, usd, details[{client, sector, vol, val, usd}]}`. It is net
+only and summed over all markets. `details` adds up exactly to the entry's `vol`, `val` and `usd`.
+
+### Checked against SCS
+
+| Check | Days | Result |
+| --- | --- | --- |
+| `period=10d`: each investor type's PKR net against SCS `loadfipi`/`loadlipi` summed over **all** markets (futures included) | 2026-12-14, -10, -01 | equal within ±7 PKR (rounding) |
+| `period=10d`: sector × type net US$ against SCS `loadfipisector` | the same three | equal to the dollar: 86, 90 and 87 rows, no row missing on either side |
+| `date=2026-12-10`: each type × market's buy and sell volume and value against SCS `loadfipi`/`loadlipi` | 2026-12-10 | **identical** in all 32 groups. Net within ±3 PKR |
+| `date=2026-12-10`: sector × type gross volumes against SCS `loadfipisector` | 2026-12-10 | identical, except 6 NDM rows where one investor type both bought and sold the same shares (net zero). SCS's sector table leaves those out and this source keeps them (up to 0.23 mn shares). Net US$ equal |
+| foreign net + local net | all ten days | about zero (a few PKR) each day, as it must be |
+
+### What a switch would change
+
+- **Two requests a day** (`type=foreign` and `type=local` with `date=`) instead of three. One row shape carries what
+  the three SCS tables carry, plus sector by market and the individual foreign types.
+- **`InvestorTypeFlow` maps exactly:** group the rows by client and market.
+- **`SectorInvestorFlow` does not map exactly.** Its buy and sell figures are US$ millions, and this source gives
+  US$ for the net only. Converting PKR at the implied rate came out about 0.001% off SCS (1.313230 against 1.313242
+  US$ mn, FIPI in Commercial Banks), so a switch should carry the sector figures in PKR rather than derive US$.
+- **It needs the broker's research sign-in, which SCS does not.** Each agent reads with its own login, the token the
+  chart and the Dividends tab already hold. Without one, there are no figures. On a hosting machine this means it
+  cannot go through the shared `stockji-psx` cache; every agent asks for itself. The calls count against the
+  research client's per-minute limit. ahl-analytics-api.md records a burst of about 25 calls in a few seconds
+  turning into `401` answers.
+- **Licensing:** this comes from the broker's own research vendor, under the account holder's login, where SCS is an
+  unofficial republication. It is still NCCPL's data. The vendor's terms are not checked.
+- **Measured on AHL only.** AKD and JS run the same CapitalStake dashboard (`akd.capitalstake.com` for AKD), and
+  Foundation can sign in to it as well. Whether the endpoint answers for those houses is not measured.
+
 ## Open
 
 - **Where users see it:** an edition's UI draws it from these two routes. No chat tool reads them yet.
