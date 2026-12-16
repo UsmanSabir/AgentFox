@@ -1966,6 +1966,36 @@ public sealed partial class SqliteTradingRepository : ITradingRepository, IAutom
                     symbol       TEXT NOT NULL,
                     PRIMARY KEY (session_date, symbol)
                 ) WITHOUT ROWID;
+                -- NCCPL's FIPI/LIPI tables, one row per (date, table) as the source served them (the d list, gzipped)
+                -- with the fingerprint the repeat check compares, and one row per date for its verdict. History from
+                -- 18 Jul 2016, about 5 KB a trading day: no age limit, bounded by the calendar. A settled day (fetched
+                -- InvestorFlowsSettledAfterDays or more after its date) is never replaced. docs/investor-flows.md.
+                CREATE TABLE IF NOT EXISTS investor_flow_tables (
+                    session_date TEXT NOT NULL,
+                    endpoint     TEXT NOT NULL,
+                    rows_gz      BLOB NOT NULL,
+                    row_count    INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    net_by_type  TEXT NOT NULL,
+                    fetched_utc  TEXT NOT NULL,
+                    -- This table's part in the day's verdict: rows, empty, or repeat (a check fired on it). NULL until judged.
+                    verdict      TEXT NULL,
+                    PRIMARY KEY (session_date, endpoint)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS investor_flow_days (
+                    session_date  TEXT PRIMARY KEY,
+                    fetched_utc   TEXT NOT NULL,
+                    settled       INTEGER NOT NULL,
+                    -- valid | quarantined | absent | closed | pending; NULL until judged.
+                    state         TEXT NULL,
+                    repeat_of     TEXT NULL,
+                    evidence      TEXT NULL,
+                    checks        TEXT NULL,
+                    -- What PSX's own market data said for a day the source left empty; kept across refetches.
+                    psx_traded    INTEGER NULL,
+                    judged_utc    TEXT NULL,
+                    verdict_final INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS intraday_bars (
                     symbol TEXT NOT NULL,
                     interval_minutes INTEGER NOT NULL,
