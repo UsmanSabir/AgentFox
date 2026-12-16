@@ -429,11 +429,14 @@ fallback or those rows silently vanish.
 | `GET /api/v3/economy-data` | macro series — GDP, etc., `{indicator, period, current, previous}` |
 | `POST /api/v3/currency-rates` | FX |
 
-**Empty for this account** (verified, not assumed): `/api/v3/settlement/{sym}` and
-`/api/v3/portfolio-investments?type={foreign|local}` (FIPI/LIPI flows) both return
-`{"response":"success","message":"No data found","data":null}` for every period value tried. The
-FIPI/LIPI foreign-flow dataset — which would be genuinely valuable on PSX — is **not provisioned**.
-The same NCCPL figures are now read from another source; see [investor-flows.md](investor-flows.md).
+**Empty for this account** (verified, not assumed): `/api/v3/settlement/{sym}` returns
+`{"response":"success","message":"No data found","data":null}`.
+
+**`/api/v3/portfolio-investments` (FIPI/LIPI) IS served, but only to a POST.** This section said in August that it
+was "not provisioned". That reading came from GET requests, which still answer "No data found". Measured
+2026-12-15: a POST with `type=foreign|local` and `date=yyyy-MM-dd` (or `period=1d|10d|3m|1y`) returns NCCPL's
+tables, and they match SCS Trade's copy. Nothing reads it yet. The request, the shapes and the comparison are in
+[investor-flows.md](investor-flows.md), "Alternate source".
 `/api/v3/payouts/industry-average` 404s.
 
 ## What this changes for the plugin
@@ -600,8 +603,8 @@ whole market), `/sectors/overview`, `/indices`, `/map` (Market Map / heatmap),
 `/pivot-points`, `/historical-data`, `/advance-charting`, `/announcement-calendar?type={FR|BRM|EOGM|PYT}`
 (the calendar behind the per-type announcement feeds), `/client-research/v2` (PDF research library).
 
-`/portfolio-investments` (FIPI/LIPI) and Settlement Analysis are also in the nav but their APIs
-return no data for this account, so their pages will be empty regardless.
+`/portfolio-investments` (FIPI/LIPI) and Settlement Analysis are also in the nav. Settlement Analysis returns no
+data for this account. FIPI/LIPI does return data, to a POST only (see above).
 
 ## Verified 2026-08-20, market open
 
