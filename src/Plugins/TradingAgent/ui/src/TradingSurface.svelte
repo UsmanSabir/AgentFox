@@ -729,7 +729,8 @@
           on:compactChange={event => workspace?.setPanelWidth?.('watchlist', event.detail ? 180 : null)}
           on:newOrder={event => {selectedSymbol = event.detail.symbol; openNewOrderDialog();}}
           on:priceAlert={event => openPriceAlert(event.detail.symbol)}
-          rowStatus={symbolExtension?.rowStatus ?? null}/>
+          rowStatus={symbolExtension?.rowStatus ?? null} rowMarker={symbolExtension?.rowMarker ?? null}
+          watchlistFilters={symbolExtension?.watchlistFilters ?? null}/>
       </WorkspacePanel>
       <WorkspacePanel {workspace} id="chart">
         <ChartPane symbol={selectedSymbol} companyName={selectedCompany} allowExpand={false}

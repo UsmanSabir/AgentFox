@@ -14,6 +14,8 @@
     selected: string | null;
     archive: CandleArchiveStatus | null;
     rowStatus?: SymbolExtensionComponent | null;
+    /** Icon-sized marker beside the symbol, drawn only in the compact rail (which hides `rowStatus`). */
+    rowMarker?: SymbolExtensionComponent | null;
     busy?: boolean;
     /** Narrow workspace rail: symbol, price and daily move; details remain in row actions. */
     compact?: boolean;
@@ -34,6 +36,7 @@
     selected,
     archive,
     rowStatus = null,
+    rowMarker = null,
     busy = false,
     compact = false,
     canReorder = false,
@@ -173,7 +176,7 @@
           onclick={event => {if (!(event.target as HTMLElement).closest('button,a,input,select,textarea')) onSelect(entry.symbol);}}
           oncontextmenu={(event) => { event.preventDefault(); void openActions(entry.symbol,0); }}
           aria-label={`${entry.symbol}, ${entry.companyName ?? 'company name unavailable'}, ${!entry.tradable ? 'monitor only' : entry.manualOnly ? 'manual only' : 'automation allowed'}${entry.manualOnlyLocked ? ', configuration locked' : ''}, ${entry.openAlerts} alerts${!entry.alertsEnabled ? ', alerts muted' : ''}`}>
-          <span class="symbol" title={`${entry.symbol} · ${entry.companyName ?? 'Name unavailable'} · ${!entry.tradable ? 'Monitor only' : entry.manualOnly ? 'Manual only' : 'Automation allowed'}`}>{#if entry.pinned}<Pin size={10}/>{/if}{entry.symbol}{#if entry.manualOnlyLocked}<Lock size={10}/>{/if}</span>
+          <span class="symbol" title={`${entry.symbol} · ${entry.companyName ?? 'Name unavailable'} · ${!entry.tradable ? 'Monitor only' : entry.manualOnly ? 'Manual only' : 'Automation allowed'}`}>{#if entry.pinned}<Pin size={10}/>{/if}<span class="ticker">{entry.symbol}</span>{#if entry.manualOnlyLocked}<Lock size={10}/>{/if}{#if compact && rowMarker}{@const Marker = rowMarker}<span class="marker"><Marker symbol={entry.symbol}/></span>{/if}</span>
           <span class="company" title={entry.companyName ?? ''}>{entry.companyName ?? 'Name unavailable'}</span>
           <span class="tags"><span>{!entry.tradable ? 'Monitor' : entry.manualOnly ? 'Manual' : 'Auto'}</span>
             {#if entry.openAlerts > 0}<span class="alert-count"><Bell size={10}/>{entry.openAlerts}</span>{/if}
@@ -257,7 +260,11 @@
   .compact .identity { grid-area:stock; justify-content:center; padding-bottom:0; }
   .compact .quote { grid-area:quote; justify-content:flex-start; padding-top:0; }
   .compact .company,.compact .tags,.compact .extension,.compact .table-footer { display:none; }
-  .compact .symbol { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.7rem; }
+  .compact .symbol { min-width:0; white-space:nowrap; font-size:.7rem; }
+  .compact .ticker { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  .compact .symbol :global(svg), .marker { flex:none; }
+  .marker { display:inline-flex; align-items:center; }
+  .marker:empty { display:none; }
   .compact .quote :global(.live-quote) { width:100%; gap:.2rem; justify-content:flex-start; }
   .compact .quote :global(small) { margin-left:auto; }
   .compact .quote :global(.change) { padding:.08rem .12rem; }
