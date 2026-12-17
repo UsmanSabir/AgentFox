@@ -9,7 +9,8 @@
     Download, Pin, PinOff, GripVertical, PanelLeftClose, PanelLeftOpen,
     Bot, Hand, Lock, ListPlus, X, Sparkles
   } from 'lucide-svelte';
-  import type { SymbolExtensionComponent } from './symbolExtensions';
+  import type { Readable } from 'svelte/store';
+  import type { SymbolExtensionComponent, WatchlistFilterGroup } from './symbolExtensions';
   import LivePriceInline from './LivePriceInline.svelte';
   import WatchlistTable from './WatchlistTable.svelte';
   import WatchlistFilters from './WatchlistFilters.svelte';
@@ -53,6 +54,10 @@
    * only `symbol` and must render nothing when it has nothing to say — see `symbolExtensions.ts`.
    */
     rowStatus?: SymbolExtensionComponent | null;
+    /** Icon-sized marker beside the symbol in the compact rail, where `rowStatus` is hidden. Null in a community build. */
+    rowMarker?: SymbolExtensionComponent | null;
+    /** Extra Filter-menu groups (a store), beside sectors and lists. Null in a community build. */
+    watchlistFilters?: Readable<readonly WatchlistFilterGroup[]> | null;
   }
 
   let {
@@ -63,8 +68,18 @@
     dense = false,
     refreshTick = 0,
     marketOpen = false,
-    rowStatus = null
+    rowStatus = null,
+    rowMarker = null,
+    watchlistFilters = null
   }: Props = $props();
+
+  // The edition's Filter-menu groups, read from its store while this panel is mounted; [] without one.
+  let extensionGroups: readonly WatchlistFilterGroup[] = $state([]);
+  $effect(() => {
+    const store = watchlistFilters;
+    if (!store) { extensionGroups = []; return; }
+    return store.subscribe(groups => { extensionGroups = Array.isArray(groups) ? groups : []; });
+  });
 
   let data: WatchlistResponse | null = $state<WatchlistResponse | null>(null);
   /**
@@ -659,7 +674,7 @@
     <div class="header-actions">
       {#if dense}
         <WatchlistFilters bind:this={filters} entries={data?.entries ?? []} loadingSectors={loading || enriching}
-          bind:activeFilter {restoreRowFocus}/>
+          bind:activeFilter {restoreRowFocus} {extensionGroups}/>
       {/if}
       {#if allowCompact}
         <button
@@ -906,7 +921,7 @@
         {/if}
       </p>
     {:else if dense}
-      <WatchlistTable bind:this={watchlistTable} entries={filteredEntries} {selected} {archive} {rowStatus} {busy} {dragOverSymbol} {compact}
+      <WatchlistTable bind:this={watchlistTable} entries={filteredEntries} {selected} {archive} {rowStatus} {rowMarker} {busy} {dragOverSymbol} {compact}
         {canReorder}
         onSelect={selectSymbol} onAction={tableAction} onSearch={focusSearch} onSearchEscape={clearSearchOnEscape}
         onDragStart={startDrag} onDragOver={dragOver} onDrop={dropOn}

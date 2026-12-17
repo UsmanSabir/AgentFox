@@ -7,7 +7,27 @@ const symbolsPerList = 250;
 const retentionMs = 180 * 24 * 60 * 60 * 1000;
 
 export type WatchlistList = { name: string; symbols: string[] };
-export type WatchlistFilter = { kind: 'sector' | 'list'; name: string; symbols: ReadonlySet<string> };
+export type WatchlistFilter = { kind: 'sector' | 'list' | 'extension'; name: string; symbols: ReadonlySet<string>; heading?: string };
+
+/**
+ * An edition's Filter-menu groups (symbolExtensions `watchlistFilters`), each narrowed to the watched symbols, in
+ * sections by heading in the order the headings first appear. A group without a usable heading or name is dropped.
+ */
+export function extensionFilterSections(
+  groups: readonly { heading: string; name: string; symbols: ReadonlySet<string> }[] | null | undefined,
+  watched: ReadonlySet<string>
+): { heading: string; filters: WatchlistFilter[] }[] {
+  const sections = new Map<string, WatchlistFilter[]>();
+  for (const group of groups ?? []) {
+    const heading = group?.heading?.trim();
+    const name = group?.name?.trim();
+    if (!heading || !name) continue;
+    const symbols = new Set([...(group.symbols ?? [])].map(s => String(s).trim().toUpperCase()).filter(s => watched.has(s)));
+    if (!sections.has(heading)) sections.set(heading, []);
+    sections.get(heading)!.push({ kind: 'extension', heading, name, symbols });
+  }
+  return [...sections].map(([heading, filters]) => ({ heading, filters }));
+}
 
 export function watchlistSectors(entries: readonly WatchlistEntry[]): WatchlistFilter[] {
   const groups = new Map<string, { name: string; symbols: Set<string> }>();

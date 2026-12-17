@@ -3,22 +3,26 @@
   import { Check, Filter, Plus, Search, Trash2, X } from 'lucide-svelte';
   import type { WatchlistEntry } from './api';
   import {
-    addWatchlistList, changeWatchlistMembership, listNameLimit, matchingFilters, readWatchlistLists, watchlistListsKey,
-    watchlistSectors, writeWatchlistLists, type WatchlistFilter, type WatchlistList
+    addWatchlistList, changeWatchlistMembership, extensionFilterSections, listNameLimit, matchingFilters, readWatchlistLists,
+    watchlistListsKey, watchlistSectors, writeWatchlistLists, type WatchlistFilter, type WatchlistList
   } from './watchlistLists';
+  import type { WatchlistFilterGroup } from './symbolExtensions';
 
   interface Props {
     entries: WatchlistEntry[];
     loadingSectors: boolean;
     activeFilter?: WatchlistFilter | null;
     restoreRowFocus: (symbol: string) => void;
+    /** An edition's groups (symbolExtensions `watchlistFilters`), already read from its store. */
+    extensionGroups?: readonly WatchlistFilterGroup[] | null;
   }
 
   let {
     entries,
     loadingSectors,
     activeFilter = $bindable(null),
-    restoreRowFocus
+    restoreRowFocus,
+    extensionGroups = null
   }: Props = $props();
 
   let lists: WatchlistList[] = $state([]);
@@ -115,7 +119,7 @@
       query = '';
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      const first = [...shownSectors, ...shownGroups][0];
+      const first = [...shownSectors, ...shownGroups, ...shownExtensionFilters][0];
       if (searching && first) choose(first);
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();
@@ -206,11 +210,22 @@
     kind: 'list', name, symbols: new Set(symbols.filter(symbol => watched.has(symbol)))
   })));
   let shownGroups = $derived(matchingFilters(customGroups, query));
+  let extensionSections = $derived(extensionFilterSections(extensionGroups, watched));
+  let shownExtensionSections = $derived(extensionSections
+    .map(section => ({ heading: section.heading, filters: matchingFilters(section.filters, query) }))
+    .filter(section => section.filters.length));
   let searching = $derived(query.trim() !== '');
+  let shownExtensionFilters = $derived(shownExtensionSections.flatMap(section => section.filters));
+  // An edition's group can go away (the edition stops offering it); its choice goes with it rather than coming back unasked.
+  $effect.pre(() => {
+    if (selection?.kind === 'extension'
+      && !extensionSections.some(section => section.filters.some(filter => filter.name === selection?.name))) selection = null;
+  });
   // Writes the bound prop, so it stays an effect rather than a derived value.
   $effect.pre(() => {
     activeFilter = selection
-      ? [...sectors, ...customGroups].find(group => group.kind === selection?.kind && group.name === selection.name)
+      ? [...sectors, ...customGroups, ...extensionSections.flatMap(section => section.filters)]
+          .find(group => group.kind === selection?.kind && group.name === selection.name)
         ?? (selection.kind === 'sector' ? { ...selection, symbols: new Set<string>() } : null)
       : null;
   });
@@ -239,7 +254,7 @@
       <span>All stocks</span><small>{entries.length}</small>
       {#if !activeFilter}<Check size={14} aria-hidden="true"/>{/if}
     </button>
-    {#if searching && !shownSectors.length && !shownGroups.length}
+    {#if searching && !shownSectors.length && !shownGroups.length && !shownExtensionFilters.length}
       <p class="hint" role="status">No sector or list matches “{query.trim()}”.</p>
     {/if}
     {#if !searching || shownSectors.length}<h3>Sectors</h3>{/if}
@@ -265,6 +280,16 @@
       </div>
     {/each}
     <button type="button" class="new-list" onclick={() => openEditor(null)}><Plus size={14} aria-hidden="true"/> New list</button>
+    {#each shownExtensionSections as section (section.heading)}
+      <h3>{section.heading}</h3>
+      {#each section.filters as group (group.name)}
+        <button type="button" class="choice" aria-pressed={activeFilter?.kind === 'extension' && activeFilter.name === group.name}
+          onclick={() => choose(group)}>
+          <span>{group.name}</span><small>{group.symbols.size}</small>
+          {#if activeFilter?.kind === 'extension' && activeFilter.name === group.name}<Check size={14} aria-hidden="true"/>{/if}
+        </button>
+      {/each}
+    {/each}
     {#if menuError}<p class="error" role="alert">{menuError}</p>{/if}
   </div>
 </dialog>

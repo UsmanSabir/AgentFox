@@ -58,6 +58,8 @@
  *    every server check applies. See that file for the editor's props and events.
  */
 
+import type { Readable } from 'svelte/store';
+
 /**
  * A Svelte component constructor.
  *
@@ -67,12 +69,30 @@
  */
 export type SymbolExtensionComponent = any;
 
+/** One group an edition offers in the watchlist's Filter menu (`watchlistFilters`). */
+export type WatchlistFilterGroup = { heading: string; name: string; symbols: ReadonlySet<string> };
+
 export type SymbolExtension = {
   /** Compact per-symbol links beside the instrument name in every chart layout. */
   instrumentLinks?: SymbolExtensionComponent | null;
 
   /** Rendered inside each watchlist row, next to the existing tags. */
   rowStatus?: SymbolExtensionComponent | null;
+
+  /**
+   * An ICON-SIZED marker for a watchlist row too narrow for `rowStatus` (the compact rail, which hides
+   * `rowStatus`). Rendered beside the symbol, only in that view. One small icon at most — a word or a
+   * chip does not fit there — and nothing at all when there is nothing to say.
+   */
+  rowMarker?: SymbolExtensionComponent | null;
+
+  /**
+   * Extra groups for the watchlist's Filter menu, beside its sectors and the user's own lists: a
+   * store of `{ heading, name, symbols }`. Each heading becomes a section; a group's count and the
+   * filtered rows are its symbols that are on the watchlist. Emit `[]` to offer nothing. Not a
+   * component: the menu owns how a group is shown and chosen, so every group reads alike.
+   */
+  watchlistFilters?: Readable<readonly WatchlistFilterGroup[]> | null;
 
   /** Rendered inside each portfolio holding row, under the instrument name. */
   holdingStatus?: SymbolExtensionComponent | null;
