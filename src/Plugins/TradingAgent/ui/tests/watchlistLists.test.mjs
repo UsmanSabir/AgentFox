@@ -1,9 +1,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  addWatchlistList, changeWatchlistMembership, matchingFilters, readWatchlistLists,
+  addWatchlistList, changeWatchlistMembership, extensionFilterSections, matchingFilters, readWatchlistLists,
   watchlistListsKey, watchlistSectors, writeWatchlistLists
 } from '../src/watchlistLists.ts';
+
+test('an edition\'s filter groups keep only watched stocks, in sections by heading, and drop unnamed groups', () => {
+  const watched = new Set(['ATRL', 'LUCK', 'NRL']);
+  const sections = extensionFilterSections([
+    { heading: 'Plans', name: 'On a recovery plan', symbols: new Set(['atrl', 'PSO']) },
+    { heading: 'Alerts', name: 'Near a target', symbols: new Set(['LUCK']) },
+    { heading: 'Plans', name: 'Nothing yet', symbols: new Set() },
+    { heading: ' ', name: 'No heading', symbols: new Set(['NRL']) },
+    { heading: 'Plans', name: '', symbols: new Set(['NRL']) }
+  ], watched);
+  assert.deepEqual(sections.map(s => [s.heading, s.filters.map(f => [f.kind, f.name, [...f.symbols]])]), [
+    ['Plans', [['extension', 'On a recovery plan', ['ATRL']], ['extension', 'Nothing yet', []]]],
+    ['Alerts', [['extension', 'Near a target', ['LUCK']]]]
+  ]);
+  assert.deepEqual(extensionFilterSections(null, watched), []);
+});
 
 test('filter search matches any part of a name, ignoring case and spaces', () => {
   const groups = [{ name: 'Cement' }, { name: 'Oil & Gas Exploration Companies' }, { name: 'Oil & Gas Marketing Companies' }];
