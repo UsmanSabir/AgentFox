@@ -91,6 +91,28 @@ public sealed class InvestorFlowStoreTests
     }
 
     [TestMethod]
+    public async Task AFill_IsKeptBesideItsDay_TheFirstForGood_AndSurvivesAFreshCopyOfTheTables()
+    {
+        foreach (var (name, store) in Stores())
+        {
+            var fill = new StoredFlowFill(Day, "the research service", FetchedAt, """{"foreign":{"data":[]},"local":{"data":[]}}""");
+            await store.SaveInvestorFlowFillAsync(fill);
+            Assert.AreEqual(0, (await store.GetInvestorFlowDaysAsync(Day, Day)).Count, $"{name}: a fill needs its day");
+
+            await store.SaveInvestorFlowTablesAsync(Day, FetchedAt, settled: false, Tables(0.5m));
+            await store.SaveInvestorFlowVerdictAsync(Day, Verdict(InvestorFlowDayState.Quarantined, final: false));
+            await store.SaveInvestorFlowFillAsync(fill);
+            await store.SaveInvestorFlowFillAsync(fill with { Source = "another", RawJson = "{}" });
+            // A fresh copy of the main source's tables leaves the fill where it was.
+            await store.SaveInvestorFlowTablesAsync(Day, FetchedAt.AddHours(1), settled: true, Tables(0.5m));
+
+            var day = (await store.GetInvestorFlowDaysAsync(Day, Day))[Day];
+            Assert.AreEqual(fill, day.Fill, $"{name}: the first fill, for good");
+            Assert.AreEqual(3, day.Tables.Count, $"{name}: the main source's tables stay as they are");
+        }
+    }
+
+    [TestMethod]
     public async Task ASettledDay_IsNeverReplaced_AndAFinalVerdictNeverOverwritten()
     {
         foreach (var (name, store) in Stores())
