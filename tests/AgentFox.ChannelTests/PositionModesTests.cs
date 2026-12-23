@@ -214,6 +214,29 @@ public sealed class PositionModesTests
         Assert.AreEqual(195m, PositionModes.AdviseStop(investment, 150m, 200m, 4m, null, 195m, noTrail)!.Level);
     }
 
+    [TestMethod]
+    public void WithNoStopThePlansOwnInitialStopIsTheFirstStop()
+    {
+        // magma, 2026-12-23: CNERGY's plan said initial stop 10.41 (entry 11.43), and the page still offered the mode's 9.72,
+        // 15% below the weekly high. Close 10.78, ATR 0.35: 10.41 is ~1 ATR under the price, which the closeness check would
+        // refuse for a rule's level; it is the owner's own number, so it stands.
+        var plan = new PositionPlan { Symbol = "CNERGY", EntryPrice = 11.43m, InitialStop = 10.41m };
+        var a = PositionModes.AdviseStop(plan, null, 10.78m, 0.35m, null, investmentLevel: 9.72m, Options, buyRate: 11.43m);
+        Assert.AreEqual(("plan-initial", 10.41m), (a!.Kind, a.Level));
+        StringAssert.Contains(a.Reason, "your plan");
+
+        // Either mode.
+        Assert.AreEqual("plan-initial", PositionModes.AdviseStop(plan with { Mode = "TRADE" }, null, 10.78m, 0.35m, null, null, Options)!.Kind);
+
+        // At or above the close it would sell at once: the mode's rule instead.
+        Assert.AreEqual(9.72m, PositionModes.AdviseStop(plan with { InitialStop = 10.78m }, null, 10.78m, null, null, 9.72m, Options)!.Level);
+        Assert.AreEqual(9.72m, PositionModes.AdviseStop(plan with { InitialStop = 11m }, null, 10.78m, null, null, 9.72m, Options)!.Level);
+
+        // With a stop already set, the initial stop only defines R: never advised as a level to move to (no raise from 10.5).
+        Assert.AreNotEqual("plan-initial", PositionModes.AdviseStop(plan, 10.30m, 10.78m, 0.35m, 11m, 9.72m, Options)?.Kind);
+        Assert.IsNull(PositionModes.AdviseStop(plan with { InitialStop = 10.6m }, 10.5m, 10.78m, null, null, null, Options));
+    }
+
     // ── stop advice ──────────────────────────────────────────────────────────
 
     [TestMethod]

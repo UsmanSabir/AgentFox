@@ -150,8 +150,15 @@ public sealed partial class TradingCoreEndpoints
             {
                 return Results.Conflict(new { error = "refused", message = ex.Message });
             }
-            http.RequestServices.GetService<ProtectiveStopWorker>()?.TriggerSoon();
-            return Results.Ok(new { stopId = successor.StopId, replaces = current.StopId, lowered = lowering });
+            var settled = await SettleMoveAsync(http.RequestServices.GetService<ProtectiveStopWorker>());
+            var replacedOpen = settled
+                && (await repository.GetProtectiveStopsAsync(openOnly: true, ct)).Any(s => s.StopId == current.StopId);
+            return Results.Ok(new
+            {
+                stopId = successor.StopId, replaces = current.StopId, lowered = lowering,
+                // False while the old stop is still open: its broker order is being cancelled, or the pass has not finished.
+                replacedClosed = settled && !replacedOpen
+            });
         }).RequireAuthorization("TradingRiskManager");
 
         // "Sell at market if missed" on an existing stop (gap review GAP 1, owner 2026-11-30). The row only: the order at the
@@ -353,15 +360,23 @@ public sealed partial class TradingCoreEndpoints
             };
             if (PositionPlans.Validate(plan) is { Count: > 0 } problems)
                 return Results.BadRequest(new { error = "invalid_plan", message = string.Join(" ", problems), problems });
-            return await store.TrySavePositionPlanAsync(plan, body.ExpectedVersion, ct) is { } saved
-                ? Results.Ok(saved)
-                : Results.Conflict(new { error = "version_conflict", message = "The plan changed since it was read. Reload it and try again." });
+            if (await store.TrySavePositionPlanAsync(plan, body.ExpectedVersion, ct) is not { } saved)
+                return Results.Conflict(new { error = "version_conflict", message = "The plan changed since it was read. Reload it and try again." });
+            // The suggested first stop follows the plan (its initial stop, PositionModes.AdviseStop): worked out again now.
+            if (http.RequestServices.GetService<ProtectionCoverageWatch>() is { } watch)
+                await watch.PlanChangedAsync(saved.Symbol, TimeSpan.FromSeconds(10));
+            return Results.Ok(saved);
         }).RequireAuthorization("TradingRiskManager");
 
-        trading.MapDelete("/position-plans/{symbol}", async (string symbol, ITradingRepository repository, CancellationToken ct) =>
-            repository is IPositionPlanStore store && await store.DeletePositionPlanAsync(symbol, ct)
-                ? Results.NoContent()
-                : Results.NotFound()).RequireAuthorization("TradingRiskManager");
+        trading.MapDelete("/position-plans/{symbol}", async (string symbol, ITradingRepository repository, HttpContext http,
+            CancellationToken ct) =>
+        {
+            if (repository is not IPositionPlanStore store || !await store.DeletePositionPlanAsync(symbol, ct)) return Results.NotFound();
+            // A suggestion taken from the plan's initial stop goes with it.
+            if (http.RequestServices.GetService<ProtectionCoverageWatch>() is { } watch)
+                await watch.PlanChangedAsync(symbol.Trim().ToUpperInvariant(), TimeSpan.FromSeconds(10));
+            return Results.NoContent();
+        }).RequireAuthorization("TradingRiskManager");
 
         // The dead-man's report (plan step 7): alive, reading the broker, priced, stops placed. The same body the
         // heartbeat pushes to the fleet watchdog.
@@ -642,6 +657,38 @@ public sealed partial class TradingCoreEndpoints
         logger.LogWarning("[ProtectiveStops] {StopId} ({Symbol}) disarmed. Native order resting today: {Resting}.",
             stop.StopId, stop.Symbol, restingToday);
         return (restingToday, cancelNote);
+    }
+
+    /// <summary>How long a stop move waits for the stop worker's pass before it answers anyway.</summary>
+    internal static readonly TimeSpan MoveSettleWait = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// After a stop move: one stop-worker pass, awaited up to <see cref="MoveSettleWait"/>, so the answer comes back with the
+    /// replaced stop already retired where it can be. Measured 2026-12-23, magma: a move of a watched CNERGY stop (Ask me,
+    /// nothing at the broker) answered at once, the page re-read the stops, and showed the old 9.72 and the new 10.41 side
+    /// by side, with "Sells &gt; holding", because the pass that closed 9.72 ran three seconds later. A replaced stop with no
+    /// broker order is closed by that pass (open market or shut); one with an order is cancelled first, which can take longer
+    /// and is then reported as still open.
+    ///
+    /// <para>The pass may reuse a recent account snapshot: a move changes no custody (the contract on
+    /// <see cref="ProtectiveStopWorker.RunNowAsync"/>). It is never cancelled once started, by the wait or by the request
+    /// going away, because a pass may be placing or cancelling an order; past the wait it simply finishes on its own.
+    /// True when the pass finished inside the wait.</para>
+    /// </summary>
+    internal static Task<bool> SettleMoveAsync(ProtectiveStopWorker? worker) =>
+        worker is null
+            ? Task.FromResult(false)
+            : AwaitPassAsync(() => worker.RunNowAsync(CancellationToken.None, allowRecentSnapshotReuse: true), MoveSettleWait);
+
+    /// <summary>Runs <paramref name="runPass"/> and waits for it up to <paramref name="wait"/>, never cancelling it. True when it finished, and did not fail, inside the wait.</summary>
+    internal static async Task<bool> AwaitPassAsync(Func<Task> runPass, TimeSpan? wait = null)
+    {
+        var pass = Task.Run(runPass);
+        // A pass that fails after the wait is the periodic pass's to repeat; observed here so it is not left unobserved.
+        _ = pass.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        if (await Task.WhenAny(pass, Task.Delay(wait ?? MoveSettleWait)) != pass) return false;
+        try { await pass; return true; }
+        catch (Exception) { return false; }
     }
 
     /// <summary>
