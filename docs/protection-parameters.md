@@ -50,7 +50,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 
 | Parameter | Default | Unit | Settings key | Meaning |
 |---|---|---|---|---|
-| `TradeMode.InitialStopAtrMultiple` | `2` | × ATR14 below entry | — | TRADE: the stop proposed when a position has none. |
+| `TradeMode.InitialStopAtrMultiple` | `2` | × ATR14 below entry | — | TRADE: the stop proposed when a position has none. In either mode, a plan's own Initial stop under the last close is proposed (and set by AutoProtect) instead. |
 | `TradeMode.BreakEvenAtR` | `1.5` | R | — | TRADE: the stop is proposed at the entry once the highest close reaches this. |
 | `TradeMode.TrailAtrMultiple` | `3` | × ATR14 below the highest close | — | TRADE: the trail, on settled closes, up-only (applied when AutoRaiseStops is on). A plan's Trail × ATR wins. |
 | `TradeMode.TimeStopWeeks` | `6` | weeks | — | TRADE: no close at +1R within this many weeks is flagged; a plan's own wins. Empty = off. |
@@ -59,7 +59,7 @@ Where a Settings key is listed, the value saved in Settings overrides the startu
 | `TradeMode.VolumeClimaxDropPct` | `3` | % from the previous close | — | Volume climax: the fall that can fire it. |
 | `TradeMode.VolumeClimaxAdvMultiple` | `2` | × 20-session average volume | — | Volume climax: the volume that can fire it. |
 | `TradeMode.VolumeClimaxExitPct` | `50` | % of the position | — | Volume climax: the share proposed for sale. |
-| `InvestmentMode.CatastrophicBelowHighestWeeklyClosePct` | `15` | % below the highest weekly close | — | INVESTMENT: the first stop (and every raise when InvestmentMode.TrailAtrMultiple is 0). |
+| `InvestmentMode.CatastrophicBelowHighestWeeklyClosePct` | `15` | % below the highest weekly close | — | INVESTMENT: the first stop, unless the plan sets its own Initial stop (and every raise when InvestmentMode.TrailAtrMultiple is 0). |
 | `InvestmentMode.TrailAtrMultiple` | `3.5` | × ATR14 below the highest close | — | INVESTMENT: the trail for a holding that has a stop, up-only (applied when AutoRaiseStops is on). A plan's Trail × ATR wins. 0 = the catastrophic level instead. |
 | `StopFallback.BuyRateAtrMultiple` | `2` | × ATR14 | — | Fallback proposal for a stopless holding whose mode gives no level under the price: this far below the average buy rate. |
 | `StopFallback.MinAtrBelowClose` | `1` | × ATR14 | — | The buy-rate fallback is used only at least this far under the last close; else the percent fallback. |
