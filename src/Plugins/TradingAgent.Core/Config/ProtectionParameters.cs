@@ -71,7 +71,7 @@ public static class ProtectionParameters
             "Re-queue a stranded stop at the lower circuit when the stock locks there. Off until the broker confirms."),
 
         new("Position modes", "TradeMode.InitialStopAtrMultiple", "× ATR14 below entry",
-            "TRADE: the stop proposed when a position has none."),
+            "TRADE: the stop proposed when a position has none. In either mode, a plan's own Initial stop under the last close is proposed (and set by AutoProtect) instead."),
         new("Position modes", "TradeMode.BreakEvenAtR", "R", "TRADE: the stop is proposed at the entry once the highest close reaches this."),
         new("Position modes", "TradeMode.TrailAtrMultiple", "× ATR14 below the highest close",
             "TRADE: the trail, on settled closes, up-only (applied when AutoRaiseStops is on). A plan's Trail × ATR wins."),
@@ -83,7 +83,7 @@ public static class ProtectionParameters
         new("Position modes", "TradeMode.VolumeClimaxAdvMultiple", "× 20-session average volume", "Volume climax: the volume that can fire it."),
         new("Position modes", "TradeMode.VolumeClimaxExitPct", "% of the position", "Volume climax: the share proposed for sale."),
         new("Position modes", "InvestmentMode.CatastrophicBelowHighestWeeklyClosePct", "% below the highest weekly close",
-            "INVESTMENT: the first stop (and every raise when InvestmentMode.TrailAtrMultiple is 0)."),
+            "INVESTMENT: the first stop, unless the plan sets its own Initial stop (and every raise when InvestmentMode.TrailAtrMultiple is 0)."),
         new("Position modes", "InvestmentMode.TrailAtrMultiple", "× ATR14 below the highest close",
             "INVESTMENT: the trail for a holding that has a stop, up-only (applied when AutoRaiseStops is on). A plan's "
             + "Trail × ATR wins. 0 = the catastrophic level instead."),
