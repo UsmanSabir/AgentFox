@@ -5,7 +5,8 @@ using TradingAgent.Research;
 namespace TradingAgent.Watchlist;
 
 /// <summary>A stop level a rule would like, and why. Advice only: a person applies it through the stop-move endpoint.</summary>
-/// <param name="Kind"><c>initial</c>, <c>break-even</c>, <c>trail</c>, <c>catastrophic</c> or <c>pre-event</c>.</param>
+/// <param name="Kind"><c>plan-initial</c> (the plan's own initial stop), <c>initial</c>, <c>break-even</c>, <c>trail</c>,
+/// <c>catastrophic</c>, <c>pre-event</c>, or a <c>fallback-*</c> level.</param>
 public sealed record StopAdvice(string Kind, string Symbol, decimal Level, string Reason);
 
 /// <summary>A dated event that can move a held stock: a macro event (no symbol) or a company's results.</summary>
@@ -165,12 +166,20 @@ public static class PositionModes
     /// moment a purchase lands. The price is the lower of the last close and the buy rate. The fallback takes its place.
     /// Unknown ATR applies no such check (nothing measured to check against). A RAISE of an existing stop is not checked:
     /// bringing a stop close is a trail's job.</para>
+    ///
+    /// <para>With NO stop, the plan's own <see cref="PositionPlan.InitialStop"/> comes first, in either mode, when it is under
+    /// the last close (owner, 2026-12-23: magma typed 10.41 as CNERGY's initial stop, saved, and was still offered the mode's
+    /// 9.72). It is the owner's own number, so no rule overrides it and no closeness check applies; one at or above the
+    /// close would sell at once, and the mode's rule is used instead. With a stop, the initial stop still only defines R.</para>
     /// </summary>
     /// <param name="buyRate">The broker's average buy rate for the holding, for the fallback; null when unknown.</param>
     public static StopAdvice? AdviseStop(PositionPlan plan, decimal? currentTrigger, decimal lastClose, decimal? atr14,
         decimal? highestClose, decimal? investmentLevel, TradingAgentOptions options, decimal? buyRate = null)
     {
         if (lastClose <= 0) return null;
+        if (currentTrigger is null && plan.InitialStop is { } own && own > 0 && own < lastClose)
+            return new StopAdvice("plan-initial", plan.Symbol, Math.Round(own, 2, MidpointRounding.AwayFromZero),
+                $"the initial stop {own:0.##} in your plan for {plan.Symbol}");
         var advice = ModeStop(plan, currentTrigger, lastClose, atr14, highestClose, investmentLevel, options);
         if (currentTrigger is not null) return advice;
         if (advice is not null && TooClose(advice.Level, lastClose, atr14, buyRate, options.StopFallback)) advice = null;

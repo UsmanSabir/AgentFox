@@ -33,8 +33,8 @@ public sealed record CoverageReport(
 /// <summary>
 /// The P0 coverage watch (owner, 2026-11-28): every two minutes, the protection status of every holding. A holding that
 /// becomes Unprotected or only partly covered — typically a buy that just filled — gets ONE alert (per symbol, status
-/// and quantity, per day) with a PROPOSED stop: TRADE, 2 × ATR below the entry; INVESTMENT, 15% below the highest
-/// weekly close. Nothing is placed: the owner protects it from the holding row, which calls
+/// and quantity, per day) with a PROPOSED stop: the plan's own initial stop when it sets one under the price, else TRADE,
+/// 2 × ATR below the entry; INVESTMENT, 15% below the highest weekly close. Nothing is placed: the owner protects it from the holding row, which calls
 /// <c>POST /api/trading/protective-stops</c>.
 /// </summary>
 public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<ProtectionCoverageWatch> logger) : BackgroundService
@@ -65,6 +65,23 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
 
     /// <summary>"Protect: All" overrides the day's declines: the owner has now asked for every holding to be protected.</summary>
     public void ForgetDeclines() => _declined.Clear();
+
+    /// <summary>
+    /// A position plan was saved or deleted: the stop suggested for <paramref name="symbol"/> may now be different (its initial stop, its
+    /// mode, its opening date), so it is worked out again, in one pass, awaited up to <paramref name="wait"/>. A suggestion is
+    /// otherwise kept until the holding is covered, so a saved plan changed nothing on the page (owner, 2026-12-23). The pass
+    /// also lets auto-protect set the first stop at once, from the plan. It is never cancelled once started. True when the
+    /// pass finished inside the wait.
+    /// </summary>
+    public async Task<bool> PlanChangedAsync(string symbol, TimeSpan wait)
+    {
+        _proposals.TryRemove(symbol.Trim(), out _);
+        var finished = await TradingCoreEndpoints.AwaitPassAsync(() => RunPassAsync(CancellationToken.None), wait);
+        if (!finished)
+            logger.LogInformation("[Coverage] {Symbol}: the pass after a plan change did not finish in {Wait}; the next pass works the stop out.",
+                symbol, wait);
+        return finished;
+    }
 
     private bool DeclinedToday(string symbol, DateOnly today) =>
         _declined.TryGetValue(symbol, out var day) && day == today;
