@@ -141,6 +141,10 @@ public sealed class TradingAgentRuntime
         // in the trading database (IInvestorFlowStore); the backfill that fills it from 2016 runs only when started by hand.
         services.AddSingleton<IInvestorFlowStore>(sp => sp.GetRequiredService<SqliteTradingRepository>());
         services.AddSingleton<InvestorFlowClient>();
+        // A day the source repeats or leaves empty is filled from the broker's research service, under the agent's own research
+        // sign-in, when that service has the day (docs/investor-flows.md, "Filling a gap from the research service"). With no
+        // research sign-in it answers nothing and the day stays a gap.
+        services.AddSingleton<IInvestorFlowFillSource, ResearchFlowFillSource>();
         services.AddSingleton<InvestorFlowBackfillRunner>();
 
         // ── Live quotes ───────────────────────────────────────────────────────

@@ -50,7 +50,7 @@ public sealed record InvestorFlowVerdict(
 /// One day as stored: its three tables, when they were fetched, whether the day is <see cref="Settled"/> (immutable, never
 /// fetched again: docs/investor-flows.md, "Settled days"), its verdict once judged, and what PSX said about trading that day
 /// when the source left it empty (<see cref="PsxTraded"/>, kept when the tables are fetched again: a past session's trading
-/// does not change).
+/// does not change), and the day's figures from a second source when the first could not give them (<see cref="Fill"/>).
 /// </summary>
 public sealed record StoredFlowDay(
     DateOnly Date,
@@ -58,7 +58,8 @@ public sealed record StoredFlowDay(
     bool Settled,
     IReadOnlyList<StoredFlowTable> Tables,
     InvestorFlowVerdict? Verdict,
-    bool? PsxTraded = null)
+    bool? PsxTraded = null,
+    StoredFlowFill? Fill = null)
 {
     public bool HasRows => Tables.Any(t => t.Rows > 0);
 }
@@ -86,6 +87,11 @@ public interface IInvestorFlowStore
     /// ignored, and a final verdict is never replaced.
     /// </summary>
     Task SaveInvestorFlowVerdictAsync(DateOnly date, InvestorFlowVerdict verdict, CancellationToken ct = default);
+    /// <summary>
+    /// Keeps a day's figures from a second source (<see cref="StoredFlowFill"/>) beside its own tables, which stay as they were.
+    /// The first fill kept for a day is kept for good, and a day never stored is ignored.
+    /// </summary>
+    Task SaveInvestorFlowFillAsync(StoredFlowFill fill, CancellationToken ct = default);
 }
 
 /// <summary>When a stored day stops being fetched again. Pure.</summary>
@@ -220,7 +226,8 @@ internal sealed class InMemoryInvestorFlowStore : IInvestorFlowStore
         {
             _days.TryGetValue(date, out var old);
             if (old is { Settled: true }) return Task.FromResult(false);
-            _days[date] = new StoredFlowDay(date, fetchedUtc, settled, tables, null, old?.PsxTraded);
+            // A fill stays with its day, as the database keeps it in a table of its own.
+            _days[date] = new StoredFlowDay(date, fetchedUtc, settled, tables, null, old?.PsxTraded, old?.Fill);
             return Task.FromResult(true);
         }
     }
@@ -230,6 +237,14 @@ internal sealed class InMemoryInvestorFlowStore : IInvestorFlowStore
         lock (_lock)
             if (_days.TryGetValue(date, out var old) && old.Verdict is not { Final: true })
                 _days[date] = old with { Verdict = verdict, PsxTraded = verdict.PsxTraded ?? old.PsxTraded };
+        return Task.CompletedTask;
+    }
+
+    public Task SaveInvestorFlowFillAsync(StoredFlowFill fill, CancellationToken ct = default)
+    {
+        lock (_lock)
+            if (_days.TryGetValue(fill.Date, out var old) && old.Fill is null)
+                _days[fill.Date] = old with { Fill = fill };
         return Task.CompletedTask;
     }
 }

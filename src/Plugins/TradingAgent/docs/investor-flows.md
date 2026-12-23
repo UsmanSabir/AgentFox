@@ -117,7 +117,7 @@ future days and days before 18 Jul 2016 are never asked at all and carry no stat
 ## Storage and settled days
 
 Days are **stored in the trading database**, beside the ledger (`SqliteTradingRepository`), so a restart
-keeps them and history reaches back years. Two tables:
+keeps them and history reaches back years. Three tables:
 
 - `investor_flow_tables`, one row per day and table: the parsed rows (gzipped JSON), the row count, the
   canonical content hash, the net by investor type, when it was fetched, and that table's verdict
@@ -125,6 +125,9 @@ keeps them and history reaches back years. Two tables:
 - `investor_flow_days`, one row per day: when it was fetched, whether it is settled, and the day's
   verdict: state, `repeatOf`, evidence, check codes, whether PSX traded, when it was judged, and whether the
   verdict is final.
+- `investor_flow_fills`, one row per gap day filled from the broker's research service: the two answers as served
+  (gzipped), whose they are and when they were fetched. Kept with its day, never replaced ("Filling a gap from the research
+  service", below).
 
 **A day is settled `InvestorFlowsSettledAfterDays` PSX calendar days after its date (default 7).** A
 settled day's tables are **immutable**: they are never fetched again and a save over them is refused. A
@@ -270,11 +273,12 @@ only 18 Jul 2016, and 19 Jul 2016 for a lag of 2, could have been missed.
 **Final verdicts:** 2,545 of 2,578. The rest are the 28 days that compare with an unread day (up to ten after each),
 whose comparison is incomplete until it is read, the four days not yet settled, and today.
 
-## Alternate source: the broker's research service (measured 2026-12-15, not wired)
+## Alternate source: the broker's research service (measured 2026-12-15; fills gaps since 2026-12-23)
 
 The broker research dashboard (CapitalStake, the same site behind the chart's daily bars and the Dividends tab) serves
-the same NCCPL tables. Measured on AHL (`ahl.capitalstake.com`) on 2026-12-15 at about 12:30 PKT. Nothing reads it
-yet. This section is here so a switch can start from measurements, not from a guess.
+the same NCCPL tables. Measured on AHL (`ahl.capitalstake.com`) on 2026-12-15 at about 12:30 PKT. It FILLS a day SCS
+repeated or left empty (the next section); SCS stays the source of every other day. This section is the measurements a
+full switch would start from.
 
 ### The request
 
@@ -348,6 +352,33 @@ only and summed over all markets. `details` adds up exactly to the entry's `vol`
   unofficial republication. It is still NCCPL's data. The vendor's terms are not checked.
 - **Measured on AHL only.** AKD and JS run the same CapitalStake dashboard (`akd.capitalstake.com` for AKD), and
   Foundation can sign in to it as well. Whether the endpoint answers for those houses is not measured.
+
+## Filling a gap from the research service
+
+**SCS's repeat is SCS's own, and the research service has the day.** Measured 2026-12-23 on AHL, from a signed-in dashboard
+tab: for 3 Dec 2026, which SCS answers with 1 Dec's rows, the research service served figures of its own, different from 1
+and 2 Dec (foreign +US$ 1.57 M, +PKR 432.8 M; individuals +PKR 4,452 M), which agree with another site republishing NCCPL
+(+US$ 1.57 M, +PKR 433 M, individuals +US$ 16.1 M). Its 1, 2 and 4 Dec agree with what SCS served for those days.
+
+So a past day judged **quarantined** (a repeat) or **absent** (empty though PSX traded) is asked of the research service once
+(`InvestorFlowClient`, `IInvestorFlowFillSource`, `ResearchFlowFillSource`; two requests, `type=foreign` and `type=local` with
+`date=`), under the agent's own research sign-in:
+
+- **The answer gets the same repeat check** as every day (`InvestorFlowFill.RepeatsEarlier`): if its rupee net per investor type
+  matches an earlier day's (the ten before it, and the day's own SCS copy) within 100 PKR on every type, with two or more types
+  that moved, it is the same repeat and fills nothing.
+- **Kept beside the day, never in place of its tables** (`investor_flow_fills`: the two answers as served, gzipped; the first fill
+  kept for a day is kept for good, with its day, no age limit). SCS's tables stay as they were, the evidence of why the day
+  needed filling, and the day's verdict stays `quarantined` or `absent` in the store and in the coverage report.
+- **Readers see a day of figures**: `state` `valid`, `filledFrom` naming the research service, in every total, and listed under
+  `filled` on `/investor-flows` (and no longer under `quarantined` or `absent`).
+- **Mapping** (`InvestorFlowFill.Parse`): the market tables group the rows by investor type and market, exactly; the sector table
+  merges the three foreign types into one `FIPI` line, as SCS gives it. The research service gives US$ for the net only, so buy and
+  sell US$ use the day's own rate (rupee nets over US$ nets across the day's rows), within about 0.001% of SCS (2026-12-15).
+- **Nothing to fill with, nothing filled**: no research sign-in, a refusal, an empty answer or a shape this client does not read
+  leaves the day a gap. A day the source gave nothing usable for is not asked again for six hours (`FillRetry`; memory only,
+  bounded like the failure memory). Days before the research service's history (it reaches at least 2020-06-01) answer empty.
+- **Measured on AHL only.** On a house where the endpoint does not answer, nothing changes.
 
 ## Open
 
