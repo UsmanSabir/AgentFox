@@ -48,6 +48,23 @@ public sealed partial class SqliteTradingRepository : IInvestorFlowStore
             }
         }
 
+        var fills = new Dictionary<DateOnly, StoredFlowFill>();
+        var fillCommand = connection.CreateCommand();
+        fillCommand.CommandText = """
+            SELECT session_date, source, fetched_utc, rows_gz
+              FROM investor_flow_fills WHERE session_date >= $from AND session_date <= $to
+            """;
+        fillCommand.Parameters.AddWithValue("$from", FlowDay(from));
+        fillCommand.Parameters.AddWithValue("$to", FlowDay(to));
+        await using (var reader = await fillCommand.ExecuteReaderAsync(ct))
+        {
+            while (await reader.ReadAsync(ct))
+            {
+                var date = FlowParseDay(reader.GetString(0));
+                fills[date] = new StoredFlowFill(date, reader.GetString(1), FlowParseUtc(reader.GetString(2)), Gunzip((byte[])reader.GetValue(3)));
+            }
+        }
+
         var days = new Dictionary<DateOnly, StoredFlowDay>();
         var dayCommand = connection.CreateCommand();
         dayCommand.CommandText = $"""
@@ -67,7 +84,8 @@ public sealed partial class SqliteTradingRepository : IInvestorFlowStore
                     reader.GetInt64(2) == 1,
                     tables.GetValueOrDefault(date) ?? [],
                     ReadVerdict(reader, 4),
-                    reader.IsDBNull(3) ? null : reader.GetInt64(3) == 1);
+                    reader.IsDBNull(3) ? null : reader.GetInt64(3) == 1,
+                    fills.GetValueOrDefault(date));
             }
         }
         return days;
@@ -188,6 +206,24 @@ public sealed partial class SqliteTradingRepository : IInvestorFlowStore
         await table.ExecuteNonQueryAsync(ct);
 
         await transaction.CommitAsync(ct);
+    }
+
+    public async Task SaveInvestorFlowFillAsync(StoredFlowFill fill, CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+        await using var connection = await OpenAsync(ct);
+        var command = connection.CreateCommand();
+        // Only beside a stored day, and never over an earlier fill: the first one kept is the one the day was served with.
+        command.CommandText = """
+            INSERT INTO investor_flow_fills (session_date, source, fetched_utc, rows_gz)
+            SELECT $d, $source, $at, $rows WHERE EXISTS (SELECT 1 FROM investor_flow_days WHERE session_date = $d)
+            ON CONFLICT(session_date) DO NOTHING
+            """;
+        command.Parameters.AddWithValue("$d", FlowDay(fill.Date));
+        command.Parameters.AddWithValue("$source", fill.Source);
+        command.Parameters.AddWithValue("$at", FlowUtc(fill.FetchedUtc));
+        command.Parameters.AddWithValue("$rows", Gzip(fill.RawJson));
+        await command.ExecuteNonQueryAsync(ct);
     }
 
     private const string VerdictColumns = "state, repeat_of, evidence, checks, psx_traded, judged_utc, verdict_final";

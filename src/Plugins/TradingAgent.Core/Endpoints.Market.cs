@@ -242,7 +242,11 @@ public sealed partial class TradingCoreEndpoints
         // No dates: the latest published day. `from`/`to` (yyyy-MM-dd, at most 31 days): that period's sum,
         // with each day's rows too when `daily=true`. Both list `quarantined` days, withheld because the source
         // served another day's figures for them, and `absent` days, which PSX traded and the source published
-        // nothing for. Both are gaps, never zero flow. End of day only; see docs/investor-flows.md.
+        // nothing for. Both are gaps, never zero flow, unless the broker's research service had the day: then it is a published
+        // day like any other, named under `filled` with whose figures they are. End of day only; see docs/investor-flows.md.
+        static IEnumerable<object> Filled(IEnumerable<InvestorFlowDay> days) =>
+            days.Where(d => d.FilledFrom is not null).Select(d => new { date = d.Date, source = d.FilledFrom }).ToList();
+
         trading.MapGet("/investor-flows", async (
             InvestorFlowClient flows,
             string? from,
@@ -277,6 +281,7 @@ public sealed partial class TradingCoreEndpoints
                         // a day PSX traded: gaps, never zero flow.
                         quarantined = latest.Quarantined,
                         absent = latest.Absent,
+                        filled = Filled(latest.Day is { } d ? [d] : []),
                         retrievedAtUtc = DateTime.UtcNow
                     });
                 }
@@ -296,6 +301,8 @@ public sealed partial class TradingCoreEndpoints
                     // published nothing): in no total and in no list above.
                     period.Quarantined,
                     period.Absent,
+                    // Days the source repeated or left empty, served from the broker's research service instead: in every total.
+                    filled = Filled(period.Days),
                     period.SectorTotals,
                     period.InvestorTotals,
                     days = daily == true ? period.Days : null,

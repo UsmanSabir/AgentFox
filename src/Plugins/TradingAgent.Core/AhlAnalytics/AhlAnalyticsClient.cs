@@ -860,6 +860,17 @@ public sealed class AhlAnalyticsClient : IDisposable
     public async Task<string?> GetEconomyDataRawAsync(CancellationToken ct = default) =>
         await SendAsync(HttpMethod.Get, "api/v3/economy-data", null, ct);
 
+    /// <summary>
+    /// NCCPL's FIPI/LIPI rows for one day, <paramref name="type"/> <c>foreign</c> or <c>local</c>: one row per investor type ×
+    /// sector × market, in PKR and shares, with the net in US$ (docs/investor-flows.md, "Alternate source"). It must be a POST:
+    /// a GET answers "No data found". Raw, because the investor-flow store keeps a filled day as served; null when the portal
+    /// does not answer.
+    /// </summary>
+    public async Task<string?> GetPortfolioInvestmentsRawAsync(string type, DateOnly day, CancellationToken ct = default) =>
+        await SendAsync(HttpMethod.Post,
+            $"api/v3/portfolio-investments?type={Uri.EscapeDataString(type)}&date={day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)}",
+            null, ct);
+
     public void Dispose()
     {
         _http.Dispose();

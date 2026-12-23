@@ -49,14 +49,17 @@ public sealed record InvestorTypeFlow(
 /// One day's flows. <see cref="State"/> says what the day is (<see cref="InvestorFlowDayState"/>; null for a day that is not
 /// a trading day, a future day, or one before the source's history): figures only when <see cref="InvestorFlowDayState.Valid"/>.
 /// A quarantined day carries its <see cref="Quarantine"/>; an absent day (the source published nothing for a day PSX traded)
-/// and a pending one carry no rows. None of them is zero flow, and none is ever filled in.
+/// and a pending one carry no rows. None of them is zero flow, and none is ever made up. The one exception is a SECOND source:
+/// a quarantined or absent day the broker's research service had its own figures for is served from those, as valid, with
+/// <see cref="FilledFrom"/> naming them (docs/investor-flows.md, "Filling a gap from the research service").
 /// </summary>
 public sealed record InvestorFlowDay(
     DateOnly Date,
     IReadOnlyList<SectorInvestorFlow> Sectors,
     IReadOnlyList<InvestorTypeFlow> Investors,
     InvestorFlowQuarantine? Quarantine = null,
-    InvestorFlowDayState? State = null)
+    InvestorFlowDayState? State = null,
+    string? FilledFrom = null)
 {
     public bool Published => Quarantine is null && (Sectors.Count > 0 || Investors.Count > 0);
 }
@@ -148,6 +151,8 @@ public sealed class InvestorFlowClient
     internal static readonly TimeSpan RecentDayTtl = TimeSpan.FromMinutes(30);
     internal static readonly TimeSpan OlderDayTtl = TimeSpan.FromHours(12);
     internal static readonly TimeSpan FailureTtl = TimeSpan.FromMinutes(5);
+    /// <summary>After asking the fill source for a day and getting nothing usable, how long before it is asked again.</summary>
+    internal static readonly TimeSpan FillRetry = TimeSpan.FromHours(6);
 
     internal const string SectorMethod = "loadfipisector";
     internal const string ForeignMethod = "loadfipi";
@@ -163,15 +168,20 @@ public sealed class InvestorFlowClient
     private readonly SemaphoreSlim _upstream = new(UpstreamConcurrency);
     private readonly ConcurrentDictionary<DateOnly, Lazy<Task<StoredFlowDay>>> _inFlight = new();
     private readonly ConcurrentDictionary<DateOnly, DateTime> _failedUntil = new();
+    private readonly IInvestorFlowFillSource? _fill;
+    // Days the fill source was asked for and gave nothing usable, until when not to ask again. Memory only, bounded like
+    // _failedUntil; a restart forgets it and asks once more.
+    private readonly ConcurrentDictionary<DateOnly, DateTime> _fillTriedUntil = new();
 
     public InvestorFlowClient(
         IOptions<TradingAgentOptions> options,
         IMarketCalendar calendar,
         ILogger<InvestorFlowClient> logger,
         IInvestorFlowStore store,
-        PsxDataClient psx)
+        PsxDataClient psx,
+        IInvestorFlowFillSource? fill = null)
         : this(options, calendar, logger, HttpResilienceFactory.Create(TimeSpan.FromSeconds(25)), TimeProvider.System,
-            store, (day, ct) => PsxTradedAsync(psx, day, ct))
+            store, (day, ct) => PsxTradedAsync(psx, day, ct), fill)
     {
     }
 
@@ -182,8 +192,10 @@ public sealed class InvestorFlowClient
         HttpClient http,
         TimeProvider clock,
         IInvestorFlowStore? store = null,
-        Func<DateOnly, CancellationToken, Task<bool?>>? psxTraded = null)
+        Func<DateOnly, CancellationToken, Task<bool?>>? psxTraded = null,
+        IInvestorFlowFillSource? fill = null)
     {
+        _fill = fill;
         _options = options;
         _calendar = calendar;
         _logger = logger;
@@ -371,7 +383,7 @@ public sealed class InvestorFlowClient
     private async Task<InvestorFlowDay> JudgeAsync(DateOnly day, IReadOnlyDictionary<DateOnly, StoredFlowDay> stored, CancellationToken ct)
     {
         var s = stored[day];
-        if (s.Verdict is { Final: true } final) return ToDay(s, final);
+        if (s.Verdict is { Final: true } final) return ToDay(await WithFillAsync(s, final, stored, ct), final);
 
         InvestorFlowVerdict verdict;
         var now = _clock.GetUtcNow().UtcDateTime;
@@ -411,7 +423,77 @@ public sealed class InvestorFlowClient
                 _logger.LogWarning("[InvestorFlows] {Day:yyyy-MM-dd} withheld: the source served {RepeatOf:yyyy-MM-dd}'s figures for it ({Evidence}).",
                     day, verdict.RepeatOf, string.Join("; ", verdict.Evidence));
         }
-        return ToDay(s, verdict);
+        return ToDay(await WithFillAsync(s, verdict, stored, ct), verdict);
+    }
+
+    /// <summary>
+    /// A gap day (withheld as a repeat, or empty though PSX traded) with its fill: the one stored, or one asked of the fill source
+    /// now and kept, provided it is not itself a repeat of an earlier day. Anything else leaves the day as it was. A past day only,
+    /// and a source that gave nothing usable is not asked again for <see cref="FillRetry"/>.
+    /// </summary>
+    private async Task<StoredFlowDay> WithFillAsync(StoredFlowDay s, InvestorFlowVerdict verdict,
+        IReadOnlyDictionary<DateOnly, StoredFlowDay> stored, CancellationToken ct)
+    {
+        if (_fill is null || s.Fill is not null || s.Date >= Today) return s;
+        if (verdict.State is not (InvestorFlowDayState.Quarantined or InvestorFlowDayState.Absent)) return s;
+        var now = _clock.GetUtcNow().UtcDateTime;
+        if (_fillTriedUntil.TryGetValue(s.Date, out var until) && until > now) return s;
+        RememberFillTried(s.Date, now + FillRetry, now);
+
+        string? raw;
+        try { raw = await _fill.GetRawDayAsync(s.Date, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[InvestorFlows] {Day:yyyy-MM-dd} could not be filled from {Source}.", s.Date, _fill.Name);
+            return s;
+        }
+        if (raw is null) return s;
+
+        IReadOnlyList<InvestorTypeFlow> investors;
+        try { (_, investors) = InvestorFlowFill.Parse(raw); }
+        catch (Exception ex) when (ex is InvalidDataException or JsonException)
+        {
+            _logger.LogWarning("[InvestorFlows] {Day:yyyy-MM-dd}: {Source} answered in a shape this client does not read ({Error}).",
+                s.Date, _fill.Name, ex.Message);
+            return s;
+        }
+        if (investors.Count == 0) return s;
+
+        // The fill gets the check every day gets: a second source repeating the same earlier day fills nothing.
+        var earlier = EarlierTradingDays(s.Date).Select(d => stored.GetValueOrDefault(d)).Where(e => e is { HasRows: true })
+            .Select(e => (e!.Date, NetPkrByType(e)));
+        if (s.HasRows) earlier = earlier.Append((s.Date, NetPkrByType(s)));
+        if (InvestorFlowFill.RepeatsEarlier(investors, earlier.ToList()) is { } repeat)
+        {
+            _logger.LogWarning("[InvestorFlows] {Day:yyyy-MM-dd} not filled: {Source} served {RepeatOf:yyyy-MM-dd}'s figures for it too.",
+                s.Date, _fill.Name, repeat);
+            return s;
+        }
+
+        var fill = new StoredFlowFill(s.Date, _fill.Name, now, raw);
+        await _store.SaveInvestorFlowFillAsync(fill, ct);
+        _fillTriedUntil.TryRemove(s.Date, out _);
+        _logger.LogInformation("[InvestorFlows] {Day:yyyy-MM-dd} ({State}) filled from {Source}.", s.Date, verdict.State, _fill.Name);
+        return s with { Fill = fill };
+    }
+
+    private void RememberFillTried(DateOnly day, DateTime until, DateTime now)
+    {
+        _fillTriedUntil[day] = until;
+        if (_fillTriedUntil.Count <= MaxRememberedFailures) return;
+        foreach (var (d, u) in _fillTriedUntil)
+            if (u <= now) _fillTriedUntil.TryRemove(new KeyValuePair<DateOnly, DateTime>(d, u));
+        foreach (var (d, u) in _fillTriedUntil.OrderBy(e => e.Value).Take(Math.Max(0, _fillTriedUntil.Count - MaxRememberedFailures)).ToList())
+            _fillTriedUntil.TryRemove(new KeyValuePair<DateOnly, DateTime>(d, u));
+    }
+
+    /// <summary>A stored day's rupee net per investor type, from its two market tables' fingerprints (all markets).</summary>
+    private static IReadOnlyDictionary<string, decimal> NetPkrByType(StoredFlowDay day)
+    {
+        var net = new Dictionary<string, decimal>(StringComparer.Ordinal);
+        foreach (var t in day.Tables.Where(t => t.Endpoint is ForeignMethod or LocalMethod))
+            foreach (var (type, v) in t.NetByType) net[type] = net.GetValueOrDefault(type) + v;
+        return net;
     }
 
     private static bool SameVerdict(InvestorFlowVerdict? a, InvestorFlowVerdict b) =>
@@ -421,6 +503,17 @@ public sealed class InvestorFlowClient
     /// <summary>A judged day as readers see it: rows only when valid, and never a filled-in zero.</summary>
     private static InvestorFlowDay ToDay(StoredFlowDay s, InvestorFlowVerdict v)
     {
+        // A gap day with a fill kept beside it is served from the fill, valid and named. A fill that no longer reads stays a gap.
+        if (v.State is InvestorFlowDayState.Quarantined or InvestorFlowDayState.Absent && s.Fill is { } fill)
+        {
+            try
+            {
+                var (filledSectors, filledInvestors) = InvestorFlowFill.Parse(fill.RawJson);
+                if (filledInvestors.Count > 0)
+                    return new InvestorFlowDay(s.Date, filledSectors, filledInvestors, null, InvestorFlowDayState.Valid, fill.Source);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or JsonException) { }
+        }
         if (v.State != InvestorFlowDayState.Valid)
         {
             var q = v.State == InvestorFlowDayState.Quarantined

@@ -1996,6 +1996,15 @@ public sealed partial class SqliteTradingRepository : ITradingRepository, IAutom
                     judged_utc    TEXT NULL,
                     verdict_final INTEGER NOT NULL DEFAULT 0
                 );
+                -- A day the source repeated or left empty, filled from the broker's research service: its two answers as
+                -- served ({"foreign":…,"local":…}, gzipped). Only gap days, a handful a year; kept with its day, like the
+                -- tables above: no age limit, bounded by the calendar. The first fill kept for a day is never replaced.
+                CREATE TABLE IF NOT EXISTS investor_flow_fills (
+                    session_date TEXT PRIMARY KEY,
+                    source       TEXT NOT NULL,
+                    fetched_utc  TEXT NOT NULL,
+                    rows_gz      BLOB NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS intraday_bars (
                     symbol TEXT NOT NULL,
                     interval_minutes INTEGER NOT NULL,
