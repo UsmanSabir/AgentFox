@@ -29,8 +29,8 @@ public interface IInvestorFlowFillSource
 /// The broker's research service (CapitalStake, the dashboard behind the chart's daily bars and the Dividends tab):
 /// <c>POST /api/v3/portfolio-investments?type={foreign|local}&amp;date=</c>, under the agent's own research sign-in.
 /// Measured on AHL 2026-12-15 against SCS (identical buy and sell figures; nets within a few rupees) and on 2026-12-23,
-/// when it served 3 Dec 2026's own figures where SCS had repeated 1 Dec's. Not measured for the other houses: where the
-/// endpoint does not answer, nothing is filled.
+/// when it served 3 Dec 2026's own figures where SCS had repeated 1 Dec's; on AKD the same day, identical to AHL's to the
+/// rupee. Not measured for JS or Foundation: where the endpoint does not answer, nothing is filled.
 /// </summary>
 public sealed class ResearchFlowFillSource(AhlAnalyticsClient research) : IInvestorFlowFillSource
 {
