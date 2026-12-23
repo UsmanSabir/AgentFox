@@ -350,8 +350,9 @@ only and summed over all markets. `details` adds up exactly to the entry's `vol`
   turning into `401` answers.
 - **Licensing:** this comes from the broker's own research vendor, under the account holder's login, where SCS is an
   unofficial republication. It is still NCCPL's data. The vendor's terms are not checked.
-- **Measured on AHL only.** AKD and JS run the same CapitalStake dashboard (`akd.capitalstake.com` for AKD), and
-  Foundation can sign in to it as well. Whether the endpoint answers for those houses is not measured.
+- **Measured on AHL and AKD.** AKD (`akd.capitalstake.com`) answered 1–4 Dec 2026 on 2026-12-23 with figures identical to
+  AHL's to the rupee, 3 Dec included. JS runs the same dashboard and Foundation can sign in to it as well; whether the
+  endpoint answers for those two is not measured.
 
 ## Filling a gap from the research service
 
@@ -378,7 +379,8 @@ So a past day judged **quarantined** (a repeat) or **absent** (empty though PSX 
 - **Nothing to fill with, nothing filled**: no research sign-in, a refusal, an empty answer or a shape this client does not read
   leaves the day a gap. A day the source gave nothing usable for is not asked again for six hours (`FillRetry`; memory only,
   bounded like the failure memory). Days before the research service's history (it reaches at least 2020-06-01) answer empty.
-- **Measured on AHL only.** On a house where the endpoint does not answer, nothing changes.
+- **Measured on AHL and AKD** (2026-12-23: AKD served 3 Dec identically to AHL). Not measured for JS or Foundation; on a
+  house where the endpoint does not answer, nothing changes.
 
 ## Open
 
