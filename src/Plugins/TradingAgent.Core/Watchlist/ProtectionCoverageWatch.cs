@@ -36,6 +36,9 @@ public sealed record CoverageReport(
 /// and quantity, per day) with a PROPOSED stop: the plan's own initial stop when it sets one under the price, else TRADE,
 /// 2 × ATR below the entry; INVESTMENT, 15% below the highest weekly close. Nothing is placed: the owner protects it from the holding row, which calls
 /// <c>POST /api/trading/protective-stops</c>.
+///
+/// <para>With auto-protect OFF ("Protect: None") the suggestion is still worked out for the Protection page, but nothing is
+/// sent (owner, 2026-12-27): the owner chose to hold without stops, and was then told about every holding every day.</para>
 /// </summary>
 public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<ProtectionCoverageWatch> logger) : BackgroundService
 {
@@ -280,6 +283,11 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             : null;
     }
 
+    /// <summary>Whether a suggestion was worked out today for the shares nothing covers now.</summary>
+    internal static bool IsCurrent(ProposedStop proposal, HoldingCoverage h, DateOnly today) =>
+        proposal.Quantity == h.Held - h.CoveredQuantity
+        && DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(proposal.ProposedUtc, PsxTime.Zone)) == today;
+
     // Auto-protect refusals already logged today (day:symbol:reason), memory only, today's only: swept each pass.
     private readonly HashSet<string> _autoRefused = [];
 
@@ -323,7 +331,8 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
             : new Dictionary<string, PositionPlan>(StringComparer.OrdinalIgnoreCase);
         PositionPlan PlanOf(string symbol) => plans.GetValueOrDefault(symbol) ?? new PositionPlan { Symbol = symbol };
 
-        var (handled, autoLines) = StopAutoProtect.IsOn(services)
+        var autoProtect = StopAutoProtect.IsOn(services);
+        var (handled, autoLines) = autoProtect
             ? await AutoProtectAsync(scope.ServiceProvider, repository, report, PlanOf, options, today, ct)
             : (new HashSet<string>(StringComparer.OrdinalIgnoreCase), new List<string>());
 
@@ -331,6 +340,16 @@ public sealed class ProtectionCoverageWatch(IServiceProvider services, ILogger<P
         foreach (var h in report.Holdings.Where(ProtectionCoverage.NeedsStop))
         {
             if (handled.Contains(h.Symbol)) continue;
+            if (!autoProtect)
+            {
+                // Protect: None. The page keeps a current suggestion; no alert, phone request or decision-log row. The
+                // holding is not marked as reported, so switching auto-protect back on the same day can still tell it.
+                if (DeclinedToday(h.Symbol, today)) continue;
+                if (_proposals.TryGetValue(h.Symbol, out var shown) && IsCurrent(shown, h, today)) continue;
+                if (await ProposeAsync(h, PlanOf(h.Symbol), options, today, ct) is { } suggested) _proposals[h.Symbol] = suggested;
+                else _proposals.TryRemove(h.Symbol, out _);
+                continue;
+            }
             var key = $"{today:yyyyMMdd}:{h.Symbol}:{h.Status}:{h.Held}:{h.CoveredQuantity}";
             // Reported once a day per state; the proposal is worked out whenever it is missing, so a holding whose stop
             // was removed again the same day gets its proposal back without a second alert (owner, 2026-11-29).

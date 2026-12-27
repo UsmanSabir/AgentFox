@@ -62,7 +62,7 @@ public static class ProtectionParameters
             + "only suggested. The sale at the stop still follows ProtectiveStopAction.", "autoRaiseStops"),
         new("Exit rules", "AutoProtect", "true / false",
             "Give every holding a stop by itself and keep it sized to the holding as shares are bought and sold. Off: stops "
-            + "are only suggested and share changes leave them alone.", "autoProtect"),
+            + "are only suggested on the Protection page, with no notification, and share changes leave them alone.", "autoProtect"),
 
         new("Exit rules", "CorporateActionStops", "Off / Propose / Act",
             "On an ex-date, propose (or make) the stop adjustment for a dividend or bonus; rights are only flagged."),

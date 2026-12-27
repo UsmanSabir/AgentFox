@@ -95,6 +95,38 @@ public class CoverageWatchTests
         Assert.AreEqual(1, rig.Notifier.Sent.Count, "one alert, not one per restart");
     }
 
+    /// <summary>Owner, 2026-12-27: "Protect: None" was followed by a notification for every holding, every day.</summary>
+    [TestMethod]
+    public async Task ProtectNoneSendsNothing_AndSwitchingBackOnTheSameDayStillReports()
+    {
+        using var rig = new WatchRig(o => o.AutoProtect = false);
+        rig.Hold("AAA", 100);
+        var watch = NewWatch(rig);
+
+        Assert.AreEqual(0, (await watch.RunOnceAsync(CancellationToken.None)).Count);
+        rig.Hold("AAA", 150);
+        Assert.AreEqual(0, (await watch.RunOnceAsync(CancellationToken.None)).Count, "a share change says nothing either");
+        Assert.AreEqual(0, rig.Notifier.Sent.Count);
+        Assert.AreEqual(0, await rig.RowsAsync(ProtectionCoverageWatch.Rule));
+
+        rig.Values.AutoProtect = true;   // no prices in this rig, so no stop can be set and the holding is reported
+        CollectionAssert.AreEqual(new[] { "AAA" }, (await watch.RunOnceAsync(CancellationToken.None)).ToArray());
+        Assert.AreEqual(1, rig.Notifier.Sent.Count);
+    }
+
+    [TestMethod]
+    public void ASuggestionIsKeptForItsDayAndShareCountOnly()
+    {
+        // 20:00 UTC on the 23rd is 01:00 on the 24th in Pakistan.
+        var proposal = new ProposedStop("AAA", PositionModes.Investment, 90m, 89m, 100, "synthetic",
+            new DateTime(2026, 12, 23, 20, 0, 0, DateTimeKind.Utc));
+        HoldingCoverage Held(int held) => new("AAA", held, CoverageStatus.Unprotected, 0, false, 0, 0, 0, [], [], []);
+        var day = new DateOnly(2026, 12, 24);
+        Assert.IsTrue(ProtectionCoverageWatch.IsCurrent(proposal, Held(100), day));
+        Assert.IsFalse(ProtectionCoverageWatch.IsCurrent(proposal, Held(150), day), "shares changed");
+        Assert.IsFalse(ProtectionCoverageWatch.IsCurrent(proposal, Held(100), day.AddDays(1)), "a new day has a new close");
+    }
+
     [TestMethod]
     public async Task ANewStateOfTheHoldingIsReportedAgain()
     {

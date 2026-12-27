@@ -102,6 +102,7 @@ public class AutoProtectTests
         var watch = new ProtectionCoverageWatch(rig.Services, NullLogger<ProtectionCoverageWatch>.Instance);
         Assert.AreEqual(0, (await watch.RunPassAsync(CancellationToken.None)).AutoProtected.Count, "off: nothing changes");
         Assert.AreEqual(1, (await rig.Repository.GetProtectiveStopsAsync(openOnly: true)).Count);
+        Assert.AreEqual(0, rig.Notifier.Sent.Count, "off: the uncovered shares are not told either");
 
         rig.Values.AutoProtect = true;
         var pass = await watch.RunPassAsync(CancellationToken.None);
@@ -111,7 +112,7 @@ public class AutoProtectTests
         Assert.AreEqual(86, successor.DesiredQuantity);
         Assert.AreEqual(395m, successor.StopTrigger);
         Assert.AreEqual(0, pass.Alerted.Count, "a stop being resized is not reported as partly protected");
-        StringAssert.Contains(rig.Notifier.Sent[^1].Message, "Protected automatically", "the off pass alerted; the on pass tells what it did");
+        StringAssert.Contains(rig.Notifier.Sent[^1].Message, "Protected automatically", "the on pass tells what it did");
 
         Assert.AreEqual(0, (await watch.RunPassAsync(CancellationToken.None)).AutoProtected.Count, "the next pass waits for the link");
     }
