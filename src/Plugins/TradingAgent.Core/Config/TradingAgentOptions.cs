@@ -166,7 +166,7 @@ public class TradingAgentOptions
     /// Give every holding a stop by itself, and keep it sized to the holding (owner, 2026-12-02: "by default add/adjust
     /// protection on stock share changes"). A holding nothing protects gets the stop the coverage watch would suggest; a
     /// buy grows that stop to cover the new shares, a sale shrinks it, at the same level. Off, nothing changes on a share
-    /// change and a stop is only suggested, as before. This reverses the 2026-12-01 rule that a first stop waits for the
+    /// change and a stop is only suggested, on the Protection page and with no notification (owner, 2026-12-27). This reverses the 2026-12-01 rule that a first stop waits for the
     /// owner's approval; what happens AT the stop still follows <see cref="ProtectiveStopAction"/>, so with Ask nothing is
     /// sold without approval. A stock whose plan says <see cref="TradingAgent.Watchlist.PositionPlan.AutoProtect"/> false is
     /// left alone. Default on; Settings <c>autoProtect</c> (the Protection page's "Protect: All / None") switches it.
