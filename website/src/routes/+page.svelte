@@ -1,14 +1,14 @@
 <script>
-  import SiteHeader from '$lib/components/SiteHeader.svelte';
-  import Hero from '$lib/components/Hero.svelte';
-  import TrustStrip from '$lib/components/TrustStrip.svelte';
-  import DecisionSteps from '$lib/components/DecisionSteps.svelte';
-  import AutonomyLadder from '$lib/components/AutonomyLadder.svelte';
-  import AudiencePaths from '$lib/components/AudiencePaths.svelte';
-  import DeploymentOptions from '$lib/components/DeploymentOptions.svelte';
-  import PlatformCapabilities from '$lib/components/PlatformCapabilities.svelte';
-  import SiteFooter from '$lib/components/SiteFooter.svelte';
-  import { base } from '$app/paths';
+  import SiteHeader from '#lib/components/SiteHeader.svelte';
+  import Hero from '#lib/components/Hero.svelte';
+  import TrustStrip from '#lib/components/TrustStrip.svelte';
+  import DecisionSteps from '#lib/components/DecisionSteps.svelte';
+  import AutonomyLadder from '#lib/components/AutonomyLadder.svelte';
+  import AudiencePaths from '#lib/components/AudiencePaths.svelte';
+  import DeploymentOptions from '#lib/components/DeploymentOptions.svelte';
+  import PlatformCapabilities from '#lib/components/PlatformCapabilities.svelte';
+  import SiteFooter from '#lib/components/SiteFooter.svelte';
+  import { asset } from '$app/paths';
 
   const siteUrl = 'https://usmansabir.github.io/AgentFox/';
 </script>
@@ -25,8 +25,8 @@
   <meta name="twitter:title" content="AgentFox — Trade with a plan, not a pulse." />
   <meta name="twitter:description" content="A local-first AI agent for explainable trading decisions and guarded automation." />
   <meta name="theme-color" content="#07100d" />
-  <link rel="manifest" href={`${base}/site.webmanifest`} />
-  <link rel="icon" href={`${base}/favicon.svg`} />
+  <link rel="manifest" href={asset('site.webmanifest')} />
+  <link rel="icon" href={asset('favicon.svg')} />
 </svelte:head>
 
 <a class="skip-link" href="#main-content">Skip to main content</a>

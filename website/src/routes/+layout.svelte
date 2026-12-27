@@ -1,8 +1,8 @@
 <script>
   import { onMount } from 'svelte';
   import '../app.css';
-  import SiteHeader from '$lib/components/SiteHeader.svelte';
-  import { nextTheme, resolveInitialTheme, THEME_STORAGE_KEY } from '$lib/theme.js';
+  import SiteHeader from '#lib/components/SiteHeader.svelte';
+  import { nextTheme, resolveInitialTheme, THEME_STORAGE_KEY } from '#lib/theme.js';
 
   let { children } = $props();
   let theme = $state(/** @type {'dark' | 'light'} */ ('dark'));

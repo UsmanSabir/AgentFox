@@ -1,5 +1,5 @@
 <script>
-  import { decisionSteps } from '$lib/content.js';
+  import { decisionSteps } from '#lib/content.js';
 </script>
 
 <section class="section" id="product">

@@ -1,7 +1,7 @@
 <script>
   import { ArrowUpRight, Cloud, Download } from '@lucide/svelte';
   import DecisionPreview from './DecisionPreview.svelte';
-  import { hero, riskDisclaimer } from '$lib/content.js';
+  import { hero, riskDisclaimer } from '#lib/content.js';
 </script>
 
 <section class="hero" id="top">

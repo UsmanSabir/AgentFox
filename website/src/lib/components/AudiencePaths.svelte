@@ -1,5 +1,5 @@
 <script>
-  import { audiences } from '$lib/content.js';
+  import { audiences } from '#lib/content.js';
 </script>
 
 <section class="section" id="audiences">
