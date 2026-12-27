@@ -1,7 +1,7 @@
 <script>
   import { GitFork, Menu, X } from '@lucide/svelte';
   import ThemeToggle from './ThemeToggle.svelte';
-  import { siteLinks } from '$lib/content.js';
+  import { siteLinks } from '#lib/content.js';
 
   let { theme, onToggleTheme } = $props();
   let menuOpen = $state(false);

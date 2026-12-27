@@ -1,6 +1,6 @@
 <script>
   import { ArrowUpRight, GitFork, Star } from '@lucide/svelte';
-  import { hero, riskDisclaimer, siteLinks } from '$lib/content.js';
+  import { hero, riskDisclaimer, siteLinks } from '#lib/content.js';
 </script>
 
 <footer class="site-footer">
