@@ -139,8 +139,8 @@ public sealed class TradingPluginConfigDefinitionProvider : IPluginConfigDefinit
                     Description = "Give every holding a stop by itself, at the level that would be suggested, and keep it " +
                                   "sized to the holding: a buy grows the stop, a sale shrinks it, at the same level. A stock " +
                                   "whose plan turns it off, or whose last stop you remove, is left alone. What happens AT the " +
-                                  "stop still follows Protective stops. Off: stops are only suggested and share changes leave " +
-                                  "them alone. Needs the protection features on.",
+                                  "stop still follows Protective stops. Off: stops are only suggested on the Protection page, with no " +
+                                  "notification, and share changes leave them alone. Needs the protection features on.",
                     Type = "boolean",
                     DefaultValue = options.AutoProtect
                 },
