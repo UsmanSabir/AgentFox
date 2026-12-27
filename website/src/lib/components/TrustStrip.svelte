@@ -1,6 +1,6 @@
 <script>
   import { ClipboardCheck, Hand, House, ShieldCheck } from '@lucide/svelte';
-  import { trustPoints } from '$lib/content.js';
+  import { trustPoints } from '#lib/content.js';
   const icons = [House, ShieldCheck, Hand, ClipboardCheck];
 </script>
 

@@ -1,5 +1,5 @@
 <script>
-  import { autonomyModes } from '$lib/content.js';
+  import { autonomyModes } from '#lib/content.js';
 </script>
 
 <section class="section autonomy-section" id="trading">

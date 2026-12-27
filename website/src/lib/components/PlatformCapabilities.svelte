@@ -1,6 +1,6 @@
 <script>
   import { Brain, Cable, MessageCircleMore, TrendingUp } from '@lucide/svelte';
-  import { capabilities } from '$lib/content.js';
+  import { capabilities } from '#lib/content.js';
   const icons = [MessageCircleMore, Brain, Cable, TrendingUp];
 </script>
 

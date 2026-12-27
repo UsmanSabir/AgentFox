@@ -1,6 +1,6 @@
 <script>
   import { Check, Cloud, Server } from '@lucide/svelte';
-  import { deploymentOptions } from '$lib/content.js';
+  import { deploymentOptions } from '#lib/content.js';
   const icons = [Server, Cloud];
 </script>
 

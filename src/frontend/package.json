@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "@types/dompurify": "^3.0.5",
-    "dompurify": "^3.4.12",
+    "dompurify": "^3.5.0",
     "marked": "^18.0.6"
   },
   "imports": {
