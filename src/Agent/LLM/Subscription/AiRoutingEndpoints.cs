@@ -15,6 +15,8 @@ public static class AiRoutingEndpoints
         [AiPurposes.Chat] = "Chat",
         [AiPurposes.StockAssessment] = "Stock assessments",
         [AiPurposes.RebuyAdvice] = "Rebuy “Ask AI”",
+        [AiPurposes.RuleOrdersAssist] = "Rule orders “Ask AI”",
+        [AiPurposes.DividendSeasonAdvice] = "Dividend seasons “Ask AI”",
     };
 
     public static void Map(IEndpointRouteBuilder endpoints)
