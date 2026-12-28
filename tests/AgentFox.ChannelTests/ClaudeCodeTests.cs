@@ -434,6 +434,34 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
+    [DataRow("rule-orders-assist")]
+    [DataRow("dividend-season-advice")]
+    public void The_other_ask_ai_panes_can_be_sent_to_a_chosen_provider(string purpose)
+    {
+        // The literals are what the premium edition asks the router for: a renamed constant would leave its row choosing nothing.
+        using var h = new Harness();
+        CollectionAssert.Contains(h.Routing.All().Keys.ToList(), purpose);
+        Assert.AreEqual(AiProviders.ClaudeCode, h.Routing.ProviderFor(purpose), "the trading default, as before it could be chosen");
+        h.Routing.Set(purpose, AiProviders.Codex);
+        Assert.AreEqual(AiProviders.Codex, h.Routing.ProviderFor(purpose));
+        Assert.AreEqual(AiProviders.ClaudeCode, h.Routing.ProviderFor(AiPurposes.RebuyAdvice), "the others keep their own choice");
+    }
+
+    [TestMethod]
+    public void An_owner_on_claude_stays_on_claude_when_the_new_rows_arrive()
+    {
+        // A routing file saved before these purposes could be chosen names only the first three.
+        using var h = new Harness();
+        var path = Path.Combine(h.Dir, "ai-routing-earlier.json");
+        File.WriteAllText(path, """{"chat":"configured","stock-assessment":"claude-code","rebuy-advice":"claude-code"}""");
+        var routing = new AiRoutingStore(path, h.Store.LegacyUseFor, NullLogger<AiRoutingStore>.Instance);
+        Assert.AreEqual(AiProviders.ClaudeCode, routing.ProviderFor(AiPurposes.RuleOrdersAssist));
+        Assert.AreEqual(AiProviders.ClaudeCode, routing.ProviderFor(AiPurposes.DividendSeasonAdvice));
+        Assert.AreEqual(AiProviders.ClaudeCode, routing.ProviderFor(AiPurposes.RebuyAdvice));
+        Assert.AreEqual(AiProviders.Configured, routing.ProviderFor(AiPurposes.Chat));
+    }
+
+    [TestMethod]
     public void Switches_saved_before_routing_existed_carry_over()
     {
         using var h = new Harness();

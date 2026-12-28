@@ -15,11 +15,15 @@ agent's screen; nothing goes through the hub.
 | --- | --- | --- |
 | `stock-assessment` | on | `StockAssessmentService` |
 | `rebuy-advice` | on | the Rebuy panel's "Ask AI" card (premium) |
+| `rule-orders-assist` | on | the rule-order windows' "Ask AI" pane (premium) |
+| `dividend-season-advice` | on | the Dividend seasons panel's "Ask AI" card (premium) |
 | `chat` | off | the main chat agent only. **Text only**: no tools, so it cannot read the account, look up prices or trade |
 
 Sub-agents, specialists and every other caller keep the configured client: they exist to call tools, and the CLI can
 never hand a tool call back (it runs its own tool loop). A caller opts in by asking `IAiClientRouter.For(purpose)`;
-the routing is decided on every call, so a change in Settings applies at once.
+the routing is decided on every call, so a change in Settings applies at once. A purpose missing from
+`AiRoutingStore.Purposes` has no row in Settings, so its owner cannot choose for it: a new caller adds its purpose there
+and its label in `AiRoutingEndpoints`.
 
 ## How a call runs
 
