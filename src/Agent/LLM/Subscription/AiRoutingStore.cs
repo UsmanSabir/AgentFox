@@ -14,7 +14,8 @@ namespace AgentFox.LLM.Subscription;
 /// </summary>
 public sealed class AiRoutingStore
 {
-    public static readonly IReadOnlyList<string> Purposes = [AiPurposes.Chat, AiPurposes.StockAssessment, AiPurposes.RebuyAdvice];
+    public static readonly IReadOnlyList<string> Purposes = [AiPurposes.Chat, AiPurposes.StockAssessment, AiPurposes.RebuyAdvice,
+        AiPurposes.RuleOrdersAssist, AiPurposes.DividendSeasonAdvice];
     public static readonly IReadOnlyList<string> Providers = [AiProviders.Configured, AiProviders.ClaudeCode, AiProviders.Codex];
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };

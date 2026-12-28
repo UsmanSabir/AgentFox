@@ -17,6 +17,12 @@ public static class AiPurposes
 
     /// <summary>The Rebuy panel's "Ask AI" card: text in, JSON out.</summary>
     public const string RebuyAdvice = "rebuy-advice";
+
+    /// <summary>The rule-order windows' "Ask AI" pane: text in, JSON out.</summary>
+    public const string RuleOrdersAssist = "rule-orders-assist";
+
+    /// <summary>The Dividend seasons panel's "Ask AI" card and its follow-up questions: text in, JSON out.</summary>
+    public const string DividendSeasonAdvice = "dividend-season-advice";
 }
 
 /// <summary>Hands out the chat client for a purpose. The routing is decided per call, so a setting changed in the UI
